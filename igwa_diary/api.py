@@ -1,0 +1,1190 @@
+"""
+IGWA Police Case Diary — Python Microservice API
+-------------------------------------------------
+Single primary endpoint for the App/Flutter Team.
+Accepts the 13-field OCR metadata payload, then in PARALLEL:
+  1. Saves the case document to MongoDB 'cases' collection.
+  2. Generates the official Form 120A Case Diary paragraphs + PDF.
+Saves diary to 'case_diaries' and entries to 'case_diary_entries'.
+Returns: case_id, diary_id, pdf_download_url.
+"""
+
+from fastapi import FastAPI, APIRouter, HTTPException, Request, Response, UploadFile, File, Form, Query
+from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from fastapi.routing import APIRoute
+from pydantic import BaseModel, Field
+from typing import List, Optional, Any
+import os
+import re
+import base64
+import asyncio
+import threading
+import urllib.parse
+import logging
+import datetime
+import zoneinfo
+from typing import Dict, Tuple
+from bson import ObjectId
+
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
+
+from igwa_diary.models import (
+    FIRMetadata, ApiResponse, CaseDiaryResponse, DiaryEntryResponse,
+    AddProgressRequest, UpdateProgressRequest, LockDiaryRequest, ChatMessageRequest,
+    parse_fir_metadata_from_dict,
+    ParaphraseRequest, ParaphraseData, ParaphraseResponse
+)
+from igwa_diary import get_diary_markdown, get_diary_html, get_diary_pdf, get_complete_case_diary_pdf
+from igwa_diary.generator import CaseDiaryGenerator
+from igwa_diary.storage import upload_pdf_to_blob
+from igwa_diary.publisher import (
+    publish_diary_pdf, publish_case_pdf, blob_pdf_filename, PdfPublishError, PdfUploadError,
+    UPLOAD_RETRIES, PDF_CACHE_MAX_AGE,
+)
+from igwa_diary.llm_client import generate_progress_title, paraphrase_text, ParaphraseError
+from igwa_diary.database import (
+    get_db,
+    is_db_connected,
+    build_case_document,
+    create_case_diary_once,
+    load_case_snapshot,
+    case_pdf_fingerprint,
+    current_case_pdf_url,
+    get_diary_from_mongodb,
+    get_case_from_mongodb,
+    get_entries_for_diary_from_mongodb,
+    add_progress_entry_to_mongodb,
+    update_progress_entry_in_mongodb,
+    lock_diary_in_mongodb,
+    current_pdf_url,
+    generate_unique_evidence_id,
+    save_evidence_to_mongodb,
+    list_evidence_for_case,
+    get_evidence_by_id,
+    get_evidence_by_url,
+    save_chat_message_to_mongodb,
+    get_chat_history_from_mongodb,
+    build_case_diary_model_from_db,
+)
+
+logger = logging.getLogger("igwa_diary.api")
+
+
+# ==============================================================================
+# Request Schema — Exact 13-field OCR Payload (as given by App Team)
+# ==============================================================================
+
+class FIRPayload(BaseModel):
+    """
+    Exact 13-field OCR metadata payload sent by the Flutter/App team
+    after FIR document scanning and OCR processing.
+    """
+    firNumber:       str            = Field(...,  alias="firNumber",        description="FIR Registration Number (e.g. 675/25)")
+    policeStation:   str            = Field(...,  alias="policeStation",     description="थाना नाम (e.g. नगर, कंकड़बाग)")
+    district:         str            = Field(...,  alias="district",           description="जिला (e.g. सारण, पटना)")
+    caseNumber:      Optional[str]  = Field(None, alias="caseNumber",        description="Case / कांड सं० (यदि अलग हो)")
+    firDate:         str            = Field(...,  alias="fIRDate",           description="FIR दर्ज होने की तिथि (DD/MM/YYYY or YYYY-MM-DD)")
+    caseType:        Optional[str]  = Field(None, alias="caseType",          description="CRIMINAL | CYBER_CRIME | FINANCIAL_FRAUD | DOMESTIC_VIOLENCE | CIVIL | OTHER")
+    incidentDate:    Optional[str]  = Field(None, alias="incidentDate",      description="घटना की तिथि")
+    incidentLocation:Optional[str]  = Field(None, alias="incidentLocation", description="घटना का स्थान / Place of Occurrence")
+    legalSection:    Optional[str]  = Field(None, alias="legalSection",      description="लागू धाराएं (e.g. धारा 303(2) BNS, 103(1) BNS)")
+    complaintName:   str            = Field(...,  alias="complaintName",     description="वादी / शिकायतकर्ता का नाम")
+    accusedPersons:  Optional[List[str]] = Field(None, alias="accusedPersons", description="अभियुक्त व्यक्तियों के नाम (list of strings)")
+    firDocument:     Optional[str]  = Field(None, alias="firDocument",       description="FIR PDF दस्तावेज़ (file.pdf / URL / base64)")
+    application:     Optional[str]  = Field(None, alias="application",       description="वादी का मूल आवेदन / प्रार्थना पत्र (Full Application Text)")
+    title:           Optional[str]  = Field(None, alias="title",              description="केस शीर्षक / Case title")
+
+    model_config = {"populate_by_name": True}
+
+
+# ==============================================================================
+# App Setup
+# ==============================================================================
+
+app = FastAPI(
+    title="IGWA Police Case Diary API",
+    description=(
+        "**Single-endpoint Python Microservice** for the IGWA App Team.\n\n"
+        "POST the 13-field OCR metadata payload → get `case_id`, `diary_id` and "
+        "`pdf_download_url` back. The API stores the case in MongoDB **and** generates "
+        "the Form 120A Case Diary PDF **in parallel**."
+    ),
+    version="3.0.0"
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+generator = CaseDiaryGenerator()
+
+# In-memory + disk PDF store
+GENERATED_PDFS: Dict[str, Tuple[bytes, str]] = {}
+OUTPUT_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "output", "diaries")
+EVIDENCE_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "output", "evidence")
+os.makedirs(OUTPUT_DIR, exist_ok=True)
+os.makedirs(EVIDENCE_DIR, exist_ok=True)
+
+
+def _pdf_cache_path(diary_id: str) -> str:
+    """
+    Disk cache location of a diary PDF. The `.v2` suffix retires files cached before
+    the closure statement moved to the lock step.
+    """
+    return os.path.join(OUTPUT_DIR, f"{diary_id}.v2.pdf")
+
+
+# Counts invalidations per diary, so a render started before a change is not cached after it.
+_PDF_CACHE_GENERATION: Dict[str, int] = {}
+_PDF_CACHE_LOCK = threading.Lock()
+
+
+def _invalidate_diary_pdf_cache(diary_id: str) -> None:
+    """Clears in-memory and disk PDF cache when diary entries or lock status change."""
+    with _PDF_CACHE_LOCK:
+        _PDF_CACHE_GENERATION[diary_id] = _PDF_CACHE_GENERATION.get(diary_id, 0) + 1
+        GENERATED_PDFS.pop(diary_id, None)
+        disk_path = _pdf_cache_path(diary_id)
+        if os.path.exists(disk_path):
+            try:
+                os.remove(disk_path)
+            except Exception:
+                pass
+
+
+def _serialize_doc(doc: Any) -> Any:
+    """Recursively converts ObjectId and datetime to JSON-safe strings."""
+    if isinstance(doc, ObjectId):
+        return str(doc)
+    if isinstance(doc, datetime.datetime):
+        return doc.isoformat()
+    if isinstance(doc, dict):
+        return {k: _serialize_doc(v) for k, v in doc.items()}
+    if isinstance(doc, list):
+        return [_serialize_doc(v) for v in doc]
+    return doc
+
+
+def _get_base_url() -> str:
+    """Returns the public base URL for constructing absolute PDF download links stored in DB."""
+    base = os.environ.get("BASE_URL", "").rstrip("/")
+    if not base:
+        # Auto-derive from NGROK_DOMAIN if BASE_URL not set
+        domain = os.environ.get("NGROK_DOMAIN", "")
+        if domain:
+            base = f"https://{domain.replace('https://', '').replace('http://', '')}"
+    return base
+
+
+def _retry_pdf_url(diary_id: str) -> str:
+    return f"/python/api/diary/{diary_id}/sync-pdf"
+
+
+def _publish_pdfs(case_id: str, diary_id: str) -> Dict[str, Any]:
+    """
+    Publishes the cumulative case PDF and the changed diary's own PDF, and returns the
+    PDF response fields. Never raises: the change is already saved, and an error status
+    would invite the client to submit it a second time.
+    """
+    urls: Dict[str, Optional[str]] = {"case": None, "diary": None}
+    errors: List[str] = []
+    for kind, publish, record_id in (("case", publish_case_pdf, case_id),
+                                     ("diary", publish_diary_pdf, diary_id)):
+        try:
+            urls[kind] = publish(record_id)
+        except Exception as e:
+            reason = str(e) if isinstance(e, PdfPublishError) else "The PDF could not be published."
+            logger.warning(f"{kind} PDF not published for {kind} {record_id}: {reason}")
+            errors.append(reason)
+            if isinstance(e, PdfUploadError):
+                break  # storage is unavailable: do not make the client wait through it twice
+
+    fields: Dict[str, Any] = {
+        "pdf_download_url": urls["case"],
+        "download_url": urls["case"],
+        "diary_pdf_url": urls["diary"],
+        "pdf_status": "current" if urls["case"] else "failed",
+    }
+    if errors:
+        fields["pdf_error"] = errors[0]
+        fields["retry_pdf_url"] = _retry_pdf_url(diary_id)
+    return fields
+
+
+def _publish_after_change(case_id: str, diary_id: str) -> Dict[str, Any]:
+    _invalidate_diary_pdf_cache(diary_id)
+    return _publish_pdfs(str(case_id), str(diary_id))
+
+
+def _case_pdf_fields(case_id: str) -> Dict[str, Any]:
+    """Read-only view of the cumulative PDF: its URL only while it is current."""
+    try:
+        case, models = load_case_snapshot(str(case_id))
+        url = current_case_pdf_url(case, case_pdf_fingerprint(models))
+    except Exception:
+        url = None
+    return {"case_pdf_url": url, "case_pdf_status": "current" if url else "outdated"}
+
+
+# ==============================================================================
+# Health Checks
+# ==============================================================================
+
+@app.get("/", tags=["Health"], summary="Root Health Check")
+@app.get("/python", tags=["Health"], summary="Python Service Status")
+@app.get("/python/health", tags=["Health"], summary="Python Service Health")
+def health():
+    db_ok = False
+    try:
+        db_ok = is_db_connected()
+    except Exception:
+        pass
+    return {
+        "service": "IGWA Police Case Diary API",
+        "status": "online",
+        "version": "3.0.0",
+        "database": "connected" if db_ok else "disconnected",
+        "primary_endpoint": "POST /python/api/process-fir-payload",
+        "docs": "/docs"
+    }
+
+
+# ==============================================================================
+# Main Router
+# ==============================================================================
+
+router = APIRouter()
+
+
+def _diary_response(diary) -> CaseDiaryResponse:
+    """The clean diary object returned to the app (only what Flutter needs)."""
+    return CaseDiaryResponse(
+        diary_number=diary.diary_number,
+        entries=[
+            DiaryEntryResponse(
+                para_number=e.para_number,
+                action_location=e.action_location,
+                content=e.content
+            )
+            for e in diary.entries
+        ]
+    )
+
+
+def _existing_diary_response(case_id: str, diary_doc: Dict[str, Any]) -> ApiResponse:
+    """Answer to a repeated FIR: the case's latest diary; no diary or case data is written."""
+    diary_id = str(diary_doc["_id"])
+    case_doc = get_case_from_mongodb(case_id)
+    diary = build_case_diary_model_from_db(case_doc, diary_doc, get_entries_for_diary_from_mongodb(diary_id))
+    return ApiResponse(
+        success=True,
+        message=(
+            f"A case diary already exists for this FIR. No new diary was created; "
+            f"returning the latest one (Diary {diary.diary_number})."
+        ),
+        case_id=case_id,
+        diary_id=diary_id,
+        db_saved=True,
+        diary_reused=True,
+        case_diary=_diary_response(diary),
+        markdown=get_diary_markdown(diary, include_checklist=True),
+        pdf_base64=base64.b64encode(get_diary_pdf(diary)).decode("ascii"),
+        **_publish_pdfs(case_id, diary_id),
+    )
+
+
+@router.post(
+    "/process-fir-payload",
+    response_model=ApiResponse,
+    summary="Process OCR FIR Payload → Generate Diary + Save to DB",
+    description=(
+        "**Primary endpoint for the Flutter/App Team.**\n\n"
+        "Send the 13-field OCR metadata payload. The API will:\n"
+        "- **Save** the case document into MongoDB `cases` collection (NestJS schema).\n"
+        "- **Generate** the official Form 120A Case Diary paragraphs and PDF.\n"
+        "- **Persist** the diary into `case_diaries` and entries into `case_diary_entries`.\n\n"
+        "Returns `case_id`, `diary_id` (unique MongoDB ObjectIds), `pdf_download_url` (cumulative case PDF) "
+        "and `diary_pdf_url`.\n\n"
+        "If this FIR (same number, police station and district) already has a diary, nothing new is "
+        "created: the latest diary is returned with `diary_reused` = true."
+    )
+)
+async def process_fir_payload(payload: FIRPayload):
+    """
+    Accepts the 13-field OCR FIR payload, generates Case Diary 01 and saves it.
+    """
+    try:
+        # Convert the typed Pydantic model → dict (using field aliases as keys)
+        raw = payload.model_dump(by_alias=True)
+
+        # Parse into FIRMetadata (the internal rich model used by the generator)
+        meta = parse_fir_metadata_from_dict(raw)
+        if meta is None:
+            raise HTTPException(status_code=400, detail="Could not parse FIR metadata from payload.")
+
+        # Build the MongoDB 'cases' document matching the NestJS Case entity schema
+        case_data = build_case_document(meta, raw_payload=raw)
+
+        def _generate_diary():
+            diary = generator.generate(meta, diary_number="01", use_bns_modern=True)
+            md  = get_diary_markdown(diary, include_checklist=True)
+            pdf = get_diary_pdf(diary)
+            return diary, md, pdf
+
+        diary, md_output, pdf_bytes = await asyncio.to_thread(_generate_diary)
+
+        # ------------------------------------------------------------------
+        # Persistence: one case per FIR, and no second Diary 01
+        # ------------------------------------------------------------------
+        diary_id = str(ObjectId())
+        case_id, existing_diary, db_saved = await asyncio.to_thread(
+            create_case_diary_once, case_data, diary, diary_id, _pdf_cache_path(diary_id)
+        )
+
+        if existing_diary:
+            return await asyncio.to_thread(_existing_diary_response, case_id, existing_diary)
+
+        filename = blob_pdf_filename(diary.fir_number, diary_id)
+
+        # 1. Memory cache
+        GENERATED_PDFS[diary_id] = (pdf_bytes, filename)
+
+        # 2. Local disk cache
+        try:
+            with open(_pdf_cache_path(diary_id), "wb") as f:
+                f.write(pdf_bytes)
+        except Exception as e:
+            logger.warning(f"PDF disk write error: {e}")
+
+        # 3. Vercel Blob. No fallback to the microservice URL: without a Blob URL none is returned.
+        if db_saved:
+            pdf = await asyncio.to_thread(_publish_pdfs, case_id, diary_id)
+        else:
+            url = None
+            try:
+                url = await asyncio.to_thread(
+                    upload_pdf_to_blob, pdf_bytes, filename,
+                    retries=UPLOAD_RETRIES, cache_max_age=PDF_CACHE_MAX_AGE,
+                )
+            except Exception as ex:
+                logger.warning(f"Vercel Blob upload failed: {type(ex).__name__}")
+            pdf = {
+                "pdf_download_url": url, "download_url": url, "diary_pdf_url": url,
+                "pdf_status": "current" if url else "failed",
+                "pdf_error": None if url else "Upload to Vercel Blob Storage failed.",
+            }
+
+        message = (
+            "Case saved to MongoDB and Case Diary 01 generated successfully."
+            if db_saved else "Case Diary generated (DB save skipped)."
+        )
+        if pdf["pdf_status"] == "failed":
+            message += " The PDF could not be uploaded to Blob Storage."
+            if db_saved:
+                message += " Do not resubmit this request; call retry_pdf_url."
+
+        return ApiResponse(
+            success=True,
+            message=message,
+            case_id=case_id,
+            diary_id=diary_id,
+            db_saved=db_saved,
+            case_diary=_diary_response(diary),
+            markdown=md_output,
+            pdf_base64=base64.b64encode(pdf_bytes).decode("ascii"),
+            **pdf,
+        )
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"process_fir_payload error: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Internal error: {str(e)}")
+
+
+# ==============================================================================
+# PDF Download  — Flutter calls this URL to get the Form 120A PDF
+# ==============================================================================
+
+@router.get(
+    "/download-pdf/{diary_id}",
+    summary="Download Form 120A PDF by Diary ID (Flutter)",
+    description="Returns the court-admissible Bihar Police Schedule 47 Form 120A PDF for the given `diary_id`."
+)
+def download_pdf(diary_id: str):
+    """
+    Retrieval order:
+    1. In-memory cache (instant)
+    2. Disk cache  output/diaries/<diary_id>.v2.pdf
+    3. MongoDB reconstruction on demand
+    4. Older disk file output/diaries/<diary_id>.pdf, only if no diary record is found
+    """
+    # Diary IDs are ObjectIds; anything else must never reach the file system.
+    if not ObjectId.is_valid(diary_id):
+        raise HTTPException(status_code=404, detail="Case Diary PDF not found.")
+
+    generation = _PDF_CACHE_GENERATION.get(diary_id, 0)
+
+    # 1. Memory
+    item = GENERATED_PDFS.get(diary_id)
+    if item:
+        pdf_bytes, filename = item
+        return _pdf_response(pdf_bytes, filename)
+
+    # 2. Disk
+    disk_path = _pdf_cache_path(diary_id)
+    if os.path.exists(disk_path):
+        with open(disk_path, "rb") as f:
+            pdf_bytes = f.read()
+        filename = f"case_diary_{diary_id}.pdf"
+        GENERATED_PDFS[diary_id] = (pdf_bytes, filename)
+        return _pdf_response(pdf_bytes, filename)
+
+    # 3. DB reconstruction (always uses persisted entries, evidence, & lock signature)
+    diary_doc = None
+    try:
+        diary_doc = get_diary_from_mongodb(diary_id)
+        if diary_doc:
+            case_doc = get_case_from_mongodb(diary_doc.get("caseId"))
+            if case_doc:
+                entries_docs = get_entries_for_diary_from_mongodb(diary_id)
+                diary = build_case_diary_model_from_db(case_doc, diary_doc, entries_docs)
+                pdf_bytes = get_diary_pdf(diary)
+                safe_fir = diary.fir_number.replace("/", "_").replace("[", "").replace("]", "").strip() or "01"
+                filename = f"case_diary_{diary.police_station}_{safe_fir}_{diary.diary_number}.pdf"
+                with _PDF_CACHE_LOCK:
+                    if _PDF_CACHE_GENERATION.get(diary_id, 0) == generation:
+                        GENERATED_PDFS[diary_id] = (pdf_bytes, filename)
+                        try:
+                            with open(disk_path, "wb") as f:
+                                f.write(pdf_bytes)
+                        except Exception:
+                            pass
+                return _pdf_response(pdf_bytes, filename)
+    except Exception as e:
+        logger.error(f"DB PDF reconstruction error for {diary_id}: {e}")
+
+    # 4. PDF of a diary that was never saved to the database
+    legacy_path = os.path.join(OUTPUT_DIR, f"{diary_id}.pdf")
+    if not diary_doc and os.path.exists(legacy_path):
+        with open(legacy_path, "rb") as f:
+            return _pdf_response(f.read(), f"case_diary_{diary_id}.pdf")
+
+    raise HTTPException(status_code=404, detail="Case Diary PDF not found.")
+
+
+def _pdf_response(pdf_bytes: bytes, filename: str) -> Response:
+    ascii_name = "case_diary_form_120a.pdf"
+    encoded = urllib.parse.quote(filename)
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{encoded}"}
+    )
+
+
+# ==============================================================================
+# Lookup Endpoints (Flutter / NestJS read-side)
+# ==============================================================================
+
+@router.get(
+    "/case/{case_id}/diaries",
+    summary="List all Diaries for a Case"
+)
+def list_case_diaries(case_id: str):
+    """
+    Returns all generated diary records (with download URLs, dates, and lock status) for a given `case_id`.
+    `pdf_url` / `download_url` are null while `pdf_status` is `outdated`.
+    """
+    try:
+        db = get_db()
+        diaries = []
+        for d in db["case_diaries"].find({"caseId": str(case_id), "deletedAt": None}).sort("diaryNo", 1):
+            d_id = str(d["_id"])
+            entries = get_entries_for_diary_from_mongodb(d_id)
+            pdf_url = current_pdf_url(d, entries)
+            diaries.append({
+                "diary_id": d_id,
+                "case_id": d.get("caseId"),
+                "diary_no": d.get("diaryNo"),
+                "diary_number": str(d.get("diaryNo", 1)).zfill(2),
+                "diary_date": d.get("diaryDate"),
+                "status": "LOCKED" if d.get("isLocked", False) else d.get("status", "OPEN"),
+                "is_locked": d.get("isLocked", False),
+                "locked_at": d.get("lockedAt").isoformat() if isinstance(d.get("lockedAt"), datetime.datetime) else d.get("lockedAt"),
+                "entry_count": len(entries),
+                "para_range": f"{entries[0].get('paraNumber')} - {entries[-1].get('paraNumber')}" if entries else None,
+                "pdf_url": pdf_url,
+                "download_url": pdf_url,
+                "pdf_status": "current" if pdf_url else "outdated",
+                "created_at": d.get("createdAt").isoformat() if isinstance(d.get("createdAt"), datetime.datetime) else d.get("createdAt"),
+                "updated_at": d.get("updatedAt").isoformat() if isinstance(d.get("updatedAt"), datetime.datetime) else d.get("updatedAt"),
+            })
+        return {"success": True, "case_id": case_id, "count": len(diaries), "diaries": diaries,
+                **_case_pdf_fields(case_id)}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get(
+    "/diary/{diary_id}",
+    summary="Get Diary Details & Paragraph Entries"
+)
+def get_diary_details(diary_id: str):
+    """
+    Returns diary metadata, lock status, download URL, and all paragraph entries for a `diary_id`.
+    The download URLs are null while `pdf_status` is `outdated`.
+    """
+    diary_doc = get_diary_from_mongodb(diary_id)
+    if not diary_doc:
+        raise HTTPException(status_code=404, detail="Case diary not found.")
+
+    entries = []
+    entry_docs = get_entries_for_diary_from_mongodb(diary_id)
+    for e in entry_docs:
+        content = e.get("entryText", {}).get("hi") if isinstance(e.get("entryText"), dict) else str(e.get("entryText", ""))
+        entries.append({
+            "entry_id": str(e["_id"]),
+            "diary_id": diary_id,
+            "case_id": e.get("caseId") or diary_doc.get("caseId"),
+            "entry_number": e.get("entryNumber"),
+            "para_number": e.get("paraNumber"),
+            "action_location": e.get("actionLocation"),
+            "activity_date": e.get("activityDate"),
+            "activity_time": e.get("activityTime"),
+            "content": content,
+            "category": e.get("category"),
+            "evidence_ids": e.get("evidenceIds", []),
+            "supported_urls": e.get("supportedUrls", []),
+            "created_by": e.get("createdById"),
+            "created_at": e.get("createdAt").isoformat() if isinstance(e.get("createdAt"), datetime.datetime) else e.get("createdAt"),
+            "updated_at": e.get("updatedAt").isoformat() if isinstance(e.get("updatedAt"), datetime.datetime) else e.get("updatedAt"),
+        })
+
+    pdf_url = current_pdf_url(diary_doc, entry_docs)
+    return {
+        "success": True,
+        "diary_id": str(diary_doc["_id"]),
+        "case_id": diary_doc.get("caseId"),
+        "diary_no": diary_doc.get("diaryNo"),
+        "diary_number": str(diary_doc.get("diaryNo", 1)).zfill(2),
+        "diary_date": diary_doc.get("diaryDate"),
+        "status": "LOCKED" if diary_doc.get("isLocked", False) else diary_doc.get("status", "OPEN"),
+        "is_locked": diary_doc.get("isLocked", False),
+        "locked_at": diary_doc.get("lockedAt").isoformat() if isinstance(diary_doc.get("lockedAt"), datetime.datetime) else diary_doc.get("lockedAt"),
+        "locking_signature": _serialize_doc(diary_doc.get("lockingSignature")),
+        "pdf_download_url": pdf_url,
+        "download_url": pdf_url,
+        "pdf_status": "current" if pdf_url else "outdated",
+        **_case_pdf_fields(diary_doc.get("caseId")),
+        "created_at": diary_doc.get("createdAt").isoformat() if isinstance(diary_doc.get("createdAt"), datetime.datetime) else diary_doc.get("createdAt"),
+        "updated_at": diary_doc.get("updatedAt").isoformat() if isinstance(diary_doc.get("updatedAt"), datetime.datetime) else diary_doc.get("updatedAt"),
+        "entries": entries
+    }
+
+
+# ==============================================================================
+# Complete Case Diary APIs (JSON & PDF across all chronological daily diaries)
+# ==============================================================================
+
+@router.get(
+    "/case/{case_id}/complete-diary",
+    summary="Get Complete Case Diary by Case ID (JSON)"
+)
+def get_complete_case_diary_json(case_id: str):
+    """Returns all daily diaries and their entries for `case_id` in chronological order."""
+    case_doc = get_case_from_mongodb(case_id)
+    if not case_doc:
+        raise HTTPException(status_code=404, detail="Case not found.")
+
+    db = get_db()
+    diary_docs = list(db["case_diaries"].find({"caseId": str(case_id), "deletedAt": None}).sort("diaryNo", 1))
+    if not diary_docs:
+        raise HTTPException(status_code=404, detail="No diaries found for this case.")
+
+    diaries_out = []
+    for d in diary_docs:
+        d_id = str(d["_id"])
+        entries_docs = get_entries_for_diary_from_mongodb(d_id)
+        model = build_case_diary_model_from_db(case_doc, d, entries_docs)
+        diaries_out.append({
+            "diary_id": d_id,
+            **model.model_dump()
+        })
+
+    return {
+        "success": True,
+        "case_id": case_id,
+        "fir_number": case_doc.get("firNumber"),
+        "total_diaries": len(diaries_out),
+        "pdf_url": f"/python/api/case/{case_id}/complete-diary/pdf",
+        **_case_pdf_fields(case_id),
+        "diaries": diaries_out,
+    }
+
+
+@router.get(
+    "/case/{case_id}/complete-diary/pdf",
+    summary="Get Complete Case Diary by Case ID (PDF)"
+)
+def get_complete_case_diary_pdf_endpoint(case_id: str):
+    """Combines all chronological daily diaries for `case_id` into one official Form 120A PDF."""
+    case_doc = get_case_from_mongodb(case_id)
+    if not case_doc:
+        raise HTTPException(status_code=404, detail="Case not found.")
+
+    db = get_db()
+    diary_docs = list(db["case_diaries"].find({"caseId": str(case_id), "deletedAt": None}).sort("diaryNo", 1))
+    if not diary_docs:
+        raise HTTPException(status_code=404, detail="No diaries found for this case.")
+
+    models = []
+    for d in diary_docs:
+        entries_docs = get_entries_for_diary_from_mongodb(str(d["_id"]))
+        models.append(build_case_diary_model_from_db(case_doc, d, entries_docs))
+
+    pdf_bytes = get_complete_case_diary_pdf(models)
+    safe_fir = str(case_doc.get("firNumber", case_id)).replace("/", "_").strip()
+    return _pdf_response(pdf_bytes, f"complete_case_diary_{safe_fir}.pdf")
+
+
+# ==============================================================================
+# Investigation Progress APIs (Date-wise Diary + Sequential Numbering + History)
+# ==============================================================================
+
+_PROGRESS_RESPONSES = {
+    200: {
+        "description": (
+            "Progress saved. With `pdf_status` = `current`, `pdf_download_url` / `download_url` are the Blob URL "
+            "of the cumulative case PDF and `diary_pdf_url` that of the diary which received the entry. "
+            "A null URL comes with `pdf_error` and `retry_pdf_url`; the progress must not be submitted again."
+        ),
+        "content": {"application/json": {"example": {
+            "success": True,
+            "message": "Investigation progress recorded.",
+            "entry_id": "6b0c0db277098d26f5a3a327",
+            "diary_id": "6b0c0db277098d26f5a3a325",
+            "case_id": "6b0c0db277098d26f5a3a324",
+            "title": "CCTV फुटेज की खोजबीन",
+            "para_number": "(05)",
+            "diary_number": "02",
+            "diary_date": "30/11/26",
+            "activity_date": "29/11/26",
+            "activity_time": "14:30:05",
+            "created_at": "2026-11-29T09:00:05.123000",
+            "pdf_download_url": "https://STORE_ID.public.blob.vercel-storage.com/case_diaries/case_diary_0086_2026_complete_6b0c0db277098d26f5a3a324-UNIQUE_SUFFIX.pdf",
+            "download_url": "https://STORE_ID.public.blob.vercel-storage.com/case_diaries/case_diary_0086_2026_complete_6b0c0db277098d26f5a3a324-UNIQUE_SUFFIX.pdf",
+            "diary_pdf_url": "https://STORE_ID.public.blob.vercel-storage.com/case_diaries/case_diary_0086_2026_6b0c0db277098d26f5a3a325-UNIQUE_SUFFIX.pdf",
+            "pdf_status": "current",
+        }}},
+    },
+    404: {"description": "Case or diary not found."},
+}
+
+
+@router.post(
+    "/case/{case_id}/progress",
+    summary="Add Investigation Progress (Auto-resolves Date-wise Diary)",
+    responses=_PROGRESS_RESPONSES,
+)
+def add_case_progress(case_id: str, req: AddProgressRequest):
+    """
+    Adds an investigation progress entry for `case_id`.
+
+    - `progress` is the only required field.
+    - If today's diary is locked, the entry goes to the next date's open diary, created if needed
+      with the next diary number. Locked diaries are never changed. The entry keeps today's date.
+    - `pdf_download_url` / `download_url`: Blob URL of the cumulative case PDF (all diaries).
+    - `diary_pdf_url`: Blob URL of the diary that received the entry.
+    - The daily closure statement is not added here; it is added when the diary is locked.
+    - `activity_date` and `activity_time` are automatically captured from the server
+      clock in the Asia/Kolkata timezone.
+    - A short Hindi title is auto-generated via Gemini and stored once in MongoDB.
+    - Automatically selects or creates a date-wise diary and assigns the next
+      sequential paragraph number.
+    """
+    # Validate progress is non-empty / non-whitespace
+    if not req.progress or not req.progress.strip():
+        raise HTTPException(status_code=422, detail="progress cannot be empty or whitespace.")
+
+    case_doc = get_case_from_mongodb(case_id)
+    if not case_doc:
+        raise HTTPException(status_code=404, detail="Case not found.")
+
+    # --- Auto-generate date and time from server clock (Asia/Kolkata) ---
+    try:
+        import zoneinfo
+        ist = zoneinfo.ZoneInfo("Asia/Kolkata")
+    except Exception:
+        import datetime as _dt
+        ist = _dt.timezone(datetime.timedelta(hours=5, minutes=30))
+    now_ist = datetime.datetime.now(ist)
+    auto_date = now_ist.strftime("%d/%m/%y")       # DD/MM/YY
+    auto_time = now_ist.strftime("%H:%M:%S")        # HH:MM:SS
+
+    # --- Generate short Hindi title via Gemini (never fails the request) ---
+    from igwa_diary.llm_client import generate_progress_title
+    title = generate_progress_title(req.progress.strip())
+
+    try:
+        entry_doc = add_progress_entry_to_mongodb(
+            case_id=case_id,
+            progress=req.progress.strip(),
+            activity_date=auto_date,
+            activity_time=auto_time,
+            action_location=title,          # title goes into left-column action_location
+            evidence_ids=[],
+            created_by=None,
+            diary_id=None,
+            title=title,
+        )
+        pdf = _publish_after_change(case_id, entry_doc["caseDiaryId"])
+        target = get_diary_from_mongodb(entry_doc["caseDiaryId"]) or {}
+        message = "Investigation progress recorded."
+        if pdf["pdf_status"] == "failed":
+            message += (" The updated PDF could not be published. Do not resubmit the progress; "
+                        "call retry_pdf_url.")
+        return {
+            "success": True,
+            "message": message,
+            "entry_id": str(entry_doc["_id"]),
+            "diary_id": entry_doc["caseDiaryId"],
+            "case_id": case_id,
+            "title": entry_doc.get("title", ""),
+            "para_number": entry_doc["paraNumber"],
+            "diary_number": str(target.get("diaryNo", "")).zfill(2) if target else None,
+            "diary_date": target.get("diaryDate"),
+            "activity_date": entry_doc["activityDate"],
+            "activity_time": entry_doc["activityTime"],
+            "created_at": entry_doc["createdAt"].isoformat(),
+            **pdf,
+        }
+    except PermissionError as pe:
+        raise HTTPException(status_code=403, detail=str(pe))
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post(
+    "/diary/{diary_id}/progress",
+    summary="Add Investigation Progress to a Diary",
+    responses=_PROGRESS_RESPONSES,
+)
+def add_diary_progress(diary_id: str, req: AddProgressRequest):
+    """
+    Adds progress to the case of `diary_id`. The entry goes to today's open diary (or, if that
+    is locked, the next date's), which may differ from `diary_id`; see `diary_id` in the response.
+    """
+    diary_doc = get_diary_from_mongodb(diary_id)
+    if not diary_doc:
+        raise HTTPException(status_code=404, detail="Case diary not found.")
+    req_copy = req.model_copy(update={"diary_id": diary_id})
+    return add_case_progress(str(diary_doc["caseId"]), req_copy)
+
+
+@router.get(
+    "/diary/{diary_id}/progress",
+    summary="Retrieve Investigation Progress & History for a Diary"
+)
+def get_diary_progress(diary_id: str):
+    """Returns all investigation progress entries and their edit history for `diary_id`."""
+    diary_doc = get_diary_from_mongodb(diary_id)
+    if not diary_doc:
+        raise HTTPException(status_code=404, detail="Case diary not found.")
+
+    entries = get_entries_for_diary_from_mongodb(diary_id)
+    items = []
+    for e in entries:
+        text = e.get("entryText", {}).get("hi") if isinstance(e.get("entryText"), dict) else str(e.get("entryText", ""))
+        items.append({
+            "entry_id": str(e["_id"]),
+            "case_id": e.get("caseId") or diary_doc.get("caseId"),
+            "diary_id": diary_id,
+            "para_number": e.get("paraNumber"),
+            "action_location": e.get("actionLocation"),
+            "description": text,
+            "activity_date": e.get("activityDate"),
+            "activity_time": e.get("activityTime"),
+            "created_by": e.get("createdById"),
+            "created_at": e.get("createdAt").isoformat() if isinstance(e.get("createdAt"), datetime.datetime) else e.get("createdAt"),
+            "updated_at": e.get("updatedAt").isoformat() if isinstance(e.get("updatedAt"), datetime.datetime) else e.get("updatedAt"),
+            "evidence_ids": e.get("evidenceIds", []),
+            "supported_urls": e.get("supportedUrls", []),
+            "history": _serialize_doc(e.get("history", [])),
+        })
+    return {
+        "success": True,
+        "diary_id": diary_id,
+        "case_id": diary_doc.get("caseId"),
+        "is_locked": diary_doc.get("isLocked", False),
+        "count": len(items),
+        "progress": items,
+    }
+
+
+@router.put(
+    "/progress/{entry_id}",
+    summary="Update Investigation Progress Entry (if Diary is OPEN)"
+)
+def update_progress(entry_id: str, req: UpdateProgressRequest):
+    """Updates an existing investigation progress entry. Blocked if the diary is LOCKED."""
+    try:
+        updated = update_progress_entry_in_mongodb(
+            entry_id=entry_id,
+            description=req.description,
+            action_location=req.action_location,
+            activity_date=req.activity_date,
+            activity_time=req.activity_time,
+            evidence_ids=req.evidence_ids,
+            updated_by=req.updated_by,
+            reason=req.reason,
+        )
+        diary_doc = get_diary_from_mongodb(updated["caseDiaryId"]) or {}
+        pdf = _publish_after_change(updated.get("caseId") or diary_doc.get("caseId"), updated["caseDiaryId"])
+        message = "Progress entry updated."
+        if pdf["pdf_status"] == "failed":
+            message += " The updated PDF could not be published; call retry_pdf_url."
+        return {
+            "success": True,
+            "message": message,
+            "entry": _serialize_doc(updated),
+            **pdf,
+        }
+    except PermissionError as pe:
+        raise HTTPException(status_code=403, detail=str(pe))
+    except ValueError as ve:
+        raise HTTPException(status_code=404, detail=str(ve))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+# ==============================================================================
+# Diary Lock & Digital Signature API
+# ==============================================================================
+
+@router.post(
+    "/diary/{diary_id}/lock",
+    summary="Explicitly Lock Case Diary with Signature"
+)
+def lock_diary(diary_id: str, req: LockDiaryRequest):
+    """
+    Explicitly locks a Case Diary. Records timestamp, officer, digital signature,
+    and audit trail, making that diary (only) read-only. Later progress goes to the
+    next date's diary.
+
+    On a successful lock the statement
+    `आज का कांड दैनिकी लिखना बंद किया। अनुसंधान जारी है।`
+    is appended as the final paragraph. Locking an already locked diary returns 400
+    and changes nothing.
+
+    The cumulative case PDF and the final diary PDF are then uploaded. If only the upload fails, the diary
+    stays locked, `pdf_status` is `failed` and `retry_pdf_url` publishes it.
+    """
+    try:
+        locked_doc = lock_diary_in_mongodb(
+            diary_id=diary_id,
+            locked_by=req.locked_by,
+            officer_name=req.officer_name,
+            officer_rank=req.officer_rank,
+            signature_data=req.signature_data,
+            remarks=req.remarks,
+        )
+        pdf = _publish_after_change(locked_doc.get("caseId"), diary_id)
+        message = "Case Diary locked successfully."
+        if pdf["pdf_status"] == "failed":
+            message += " The final PDF could not be published; call retry_pdf_url."
+        return {
+            "success": True,
+            "message": message,
+            "diary_id": diary_id,
+            "is_locked": True,
+            "status": "LOCKED",
+            "locked_at": locked_doc.get("lockedAt").isoformat() if isinstance(locked_doc.get("lockedAt"), datetime.datetime) else locked_doc.get("lockedAt"),
+            "locking_signature": _serialize_doc(locked_doc.get("lockingSignature")),
+            **pdf,
+        }
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post(
+    "/diary/{diary_id}/sync-pdf",
+    summary="Publish the Latest Diary PDF to Blob Storage (safe to retry)",
+    responses={404: {"description": "Case diary not found."},
+               502: {"description": "The PDF could not be published; retry later."}},
+)
+def sync_diary_pdf(diary_id: str):
+    """
+    Recovery for `pdf_status` = `failed` or `outdated`. Publishes the cumulative case PDF
+    and this diary's PDF. Changes no diary content and never adds entries. PDFs that are
+    already current are returned without a new upload.
+    """
+    diary_doc = get_diary_from_mongodb(diary_id)
+    if not diary_doc:
+        raise HTTPException(status_code=404, detail="Case diary not found.")
+    pdf = _publish_pdfs(str(diary_doc.get("caseId")), diary_id)
+    if "pdf_error" in pdf:
+        raise HTTPException(status_code=502, detail=pdf["pdf_error"])
+    return {"success": True, "diary_id": diary_id, **pdf}
+
+
+# ==============================================================================
+# Evidence Upload & Retrieval APIs
+# ==============================================================================
+
+@router.post(
+    "/evidence/upload",
+    summary="Upload Evidence File (PDF, Image, Audio, Video, Document)"
+)
+async def upload_evidence(
+    file: UploadFile = File(...),
+    case_id: str = Form(...),
+    diary_id: Optional[str] = Form(None),
+    entry_id: Optional[str] = Form(None),
+    user_id: Optional[str] = Form(None),
+    description: Optional[str] = Form(None),
+):
+    """
+    Uploads an evidence file, assigns a unique CASE-based Evidence ID (EVD-...),
+    stores it safely using the unique ID (never raw original filename), and
+    associates it with the case/diary/entry in MongoDB 'evidences'.
+    """
+    case_doc = get_case_from_mongodb(case_id)
+    if not case_doc:
+        raise HTTPException(status_code=404, detail="Case not found.")
+
+    if diary_id:
+        d_doc = get_diary_from_mongodb(diary_id)
+        if not d_doc:
+            raise HTTPException(status_code=404, detail="Diary not found.")
+        if d_doc.get("isLocked", False):
+            raise HTTPException(status_code=403, detail="Cannot attach evidence to a LOCKED diary.")
+
+    raw_bytes = await file.read()
+    if not raw_bytes:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+
+    orig_name = file.filename or "evidence_file"
+    ext = os.path.splitext(orig_name)[1].lower()
+    evidence_id = generate_unique_evidence_id(case_id)
+    stored_filename = f"{evidence_id}{ext}"
+
+    case_evd_dir = os.path.join(EVIDENCE_DIR, re.sub(r"[^a-zA-Z0-9_\-]", "_", case_id))
+    os.makedirs(case_evd_dir, exist_ok=True)
+    local_path = os.path.join(case_evd_dir, stored_filename)
+    with open(local_path, "wb") as f:
+        f.write(raw_bytes)
+
+    blob_url = None
+    try:
+        blob_url = await asyncio.to_thread(upload_pdf_to_blob, raw_bytes, stored_filename, "evidence")
+    except Exception:
+        blob_url = None
+
+    rel_url = f"/python/api/evidence/{evidence_id}/file"
+    base = _get_base_url()
+    final_url = blob_url or (f"{base}{rel_url}" if base else rel_url)
+
+    evd_doc = save_evidence_to_mongodb(
+        case_id=case_id,
+        evidence_id=evidence_id,
+        stored_filename=stored_filename,
+        original_filename=orig_name,
+        mime_type=file.content_type or "application/octet-stream",
+        size_bytes=len(raw_bytes),
+        url=final_url,
+        local_path=local_path,
+        diary_id=diary_id,
+        entry_id=entry_id,
+        uploaded_by=user_id,
+        description=description,
+    )
+    return {
+        "success": True,
+        "evidence_id": evidence_id,
+        "id": str(evd_doc["_id"]),
+        "case_id": case_id,
+        "diary_id": diary_id,
+        "entry_id": entry_id,
+        "stored_filename": stored_filename,
+        "original_filename": orig_name,
+        "category": evd_doc["category"],
+        "mime_type": evd_doc["mimeType"],
+        "size_bytes": evd_doc["sizeBytes"],
+        "url": final_url,
+        "uploaded_at": evd_doc["uploadedAt"].isoformat(),
+    }
+
+
+@router.get(
+    "/case/{case_id}/evidence",
+    summary="Get Evidence List for a Case"
+)
+def get_case_evidence_list(
+    case_id: str,
+    diary_id: Optional[str] = Query(None),
+    category: Optional[str] = Query(None),
+):
+    """Returns all evidence records associated with `case_id`."""
+    docs = list_evidence_for_case(case_id, diary_id=diary_id, category=category)
+    return {
+        "success": True,
+        "case_id": case_id,
+        "count": len(docs),
+        "evidence": [_serialize_doc(d) for d in docs],
+    }
+
+
+@router.get(
+    "/evidence/by-url",
+    summary="Get Evidence Details by URL"
+)
+def get_evidence_details_by_url(url: str = Query(..., description="Evidence file URL")):
+    """Retrieves evidence metadata matching the given URL."""
+    doc = get_evidence_by_url(url)
+    if not doc:
+        raise HTTPException(status_code=404, detail="Evidence not found for the given URL.")
+    return {"success": True, "evidence": _serialize_doc(doc)}
+
+
+@router.get(
+    "/evidence/{evidence_id}",
+    summary="Get Individual Evidence Details by ID"
+)
+def get_evidence_details(evidence_id: str):
+    """Retrieves metadata for a single evidence item by `evidenceId` or MongoDB `_id`."""
+    doc = get_evidence_by_id(evidence_id)
+    if not doc:
+        raise HTTPException(status_code=404, detail="Evidence not found.")
+    return {"success": True, "evidence": _serialize_doc(doc)}
+
+
+@router.get(
+    "/evidence/{evidence_id}/file",
+    summary="Download / Stream Evidence File"
+)
+def download_evidence_file(evidence_id: str):
+    """Streams the stored evidence file from local disk."""
+    doc = get_evidence_by_id(evidence_id)
+    if not doc:
+        raise HTTPException(status_code=404, detail="Evidence not found.")
+    local_path = doc.get("localPath")
+    if not local_path or not os.path.exists(local_path):
+        raise HTTPException(status_code=404, detail="Evidence file not found on disk.")
+    with open(local_path, "rb") as f:
+        data = f.read()
+    fname = urllib.parse.quote(doc.get("originalFilename") or doc.get("storedFilename") or "evidence")
+    return Response(
+        content=data,
+        media_type=doc.get("mimeType") or "application/octet-stream",
+        headers={"Content-Disposition": f"inline; filename*=UTF-8''{fname}"}
+    )
+
+
+# ==============================================================================
+# Chat History APIs (Case-Scoped AI Conversation History)
+# ==============================================================================
+
+@router.post(
+    "/case/{case_id}/chat-history",
+    summary="Save AI Chat Message for a Case"
+)
+def post_case_chat_message(case_id: str, req: ChatMessageRequest):
+    """Stores a chat message strictly scoped to `case_id` and `user_id`."""
+    doc = save_chat_message_to_mongodb(
+        case_id=case_id,
+        role=req.role,
+        content=req.content,
+        user_id=req.user_id,
+        diary_id=req.diary_id,
+        metadata=req.metadata,
+    )
+    return {"success": True, "message_id": str(doc["_id"]), "record": _serialize_doc(doc)}
+
+
+@router.get(
+    "/case/{case_id}/chat-history",
+    summary="Get AI Chat History for a Case"
+)
+def get_case_chat_history(
+    case_id: str,
+    user_id: Optional[str] = Query(None),
+    limit: int = Query(100, ge=1, le=500),
+):
+    """Retrieves AI conversation history strictly for `case_id` without mixing cases."""
+    docs = get_chat_history_from_mongodb(case_id=case_id, user_id=user_id, limit=limit)
+    return {
+        "success": True,
+        "case_id": case_id,
+        "count": len(docs),
+        "history": [_serialize_doc(d) for d in docs],
+    }
+
+
+# ==============================================================================
+# Paraphrasing API (stateless — no database access, nothing stored)
+# ==============================================================================
+
+class _NoInputEchoRoute(APIRoute):
+    """Keeps FastAPI's 422 error shape but never echoes the submitted text back."""
+
+    def get_route_handler(self):
+        handler = super().get_route_handler()
+
+        async def _handle(request: Request):
+            try:
+                return await handler(request)
+            except RequestValidationError as exc:
+                errors = [{k: e[k] for k in ("type", "loc", "msg")} for e in exc.errors()]
+                return JSONResponse(status_code=422, content={"detail": errors})
+
+        return _handle
+
+
+async def paraphrase(req: ParaphraseRequest):
+    """
+    Rewrites `text` (Hindi, English or mixed) in professional police documentation
+    language using Gemini and returns it in the same response.
+    """
+    try:
+        result = await asyncio.to_thread(paraphrase_text, req.text.strip())
+    except ParaphraseError as e:
+        raise HTTPException(status_code=e.status_code, detail=e.message)
+    except Exception as e:
+        # Log the exception type only: messages may contain the text or the API key.
+        logger.error(f"paraphrase error: {type(e).__name__}")
+        raise HTTPException(status_code=500, detail="Internal error while paraphrasing.")
+    return ParaphraseResponse(success=True, data=ParaphraseData(paraphrased_text=result))
+
+
+router.add_api_route(
+    "/paraphrase",
+    paraphrase,
+    methods=["POST"],
+    response_model=ParaphraseResponse,
+    summary="Paraphrase Text (Gemini)",
+    route_class_override=_NoInputEchoRoute,
+)
+
+
+# ==============================================================================
+# Mount Router
+# ==============================================================================
+
+app.include_router(router, prefix="/python/api", tags=["Case Diary Engine"])
+app.include_router(router, prefix="/api/python", include_in_schema=False)
+app.include_router(router, prefix="/api",        include_in_schema=False)

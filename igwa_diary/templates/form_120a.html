@@ -1,0 +1,380 @@
+<!DOCTYPE html>
+<html lang="hi">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>केस दैनिकी - {{ diaries[0].police_station if diaries else '' }} कांड सं० {{ diaries[0].fir_number if diaries else '' }}</title>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Noto+Sans+Devanagari:wght@400;500;600;700&display=swap');
+
+        @page {
+            size: A4 portrait;
+            margin: 6mm 8mm 6mm 8mm;
+        }
+        * {
+            box-sizing: border-box;
+            -webkit-print-color-adjust: exact;
+            print-color-adjust: exact;
+        }
+        body {
+            font-family: "Noto Sans Devanagari", "Devanagari MT", "Devanagari Sangam MN", "Mangal", "Segoe UI", Arial, sans-serif;
+            font-size: 12px;
+            line-height: 1.45;
+            color: #000;
+            background-color: #fff;
+            margin: 0;
+            padding: 0;
+        }
+        .diary-page {
+            width: 100%;
+            margin: 0 auto;
+            background: #fff;
+            page-break-after: always;
+        }
+        .diary-page:last-child {
+            page-break-after: auto;
+        }
+
+        /* Two-Column Government Table matching 17% / 83% Bihar Police Form 120A */
+        .diary-table {
+            width: 100%;
+            height: 282mm;
+            border-collapse: collapse;
+            table-layout: fixed;
+            border-bottom: 1.2px solid #000;
+        }
+        .diary-table thead {
+            display: table-header-group;
+        }
+        .th-meta-container {
+            border: none !important;
+            padding: 0 0 4px 0 !important;
+            background: #fff;
+            font-weight: normal;
+            text-align: left;
+        }
+
+        /* Official Government Header - Exact Fields & Arrangement (No Dotted Patterns) */
+        .official-header {
+            width: 100%;
+            margin-bottom: 4px;
+            font-size: 12px;
+            color: #000;
+        }
+        .header-row-1 {
+            display: flex;
+            justify-content: space-between;
+            align-items: baseline;
+            font-size: 12.5px;
+            font-weight: 600;
+            margin-bottom: 3px;
+        }
+        .header-row-1 .col-left {
+            text-align: left;
+        }
+        .header-row-1 .col-right {
+            text-align: right;
+            font-weight: 700;
+        }
+
+        .header-row-2 {
+            display: flex;
+            justify-content: space-between;
+            align-items: baseline;
+            font-size: 12px;
+            margin-bottom: 4px;
+        }
+        .header-row-2 .col-left-group {
+            display: flex;
+            gap: 16px;
+        }
+        .header-row-2 .col-right-group {
+            display: flex;
+            gap: 32px;
+        }
+        .header-row-2 .diary-no-bold {
+            font-weight: 600;
+        }
+
+        .header-row-3 {
+            display: flex;
+            justify-content: space-between;
+            align-items: baseline;
+            font-size: 12px;
+            margin-bottom: 3px;
+        }
+        .header-row-4 {
+            display: flex;
+            justify-content: space-between;
+            align-items: baseline;
+            font-size: 12px;
+            margin-bottom: 4px;
+        }
+
+        /* Column Headers (Row 4) */
+        .header-cols-row th {
+            border-top: 1.2px solid #000;
+            border-bottom: 1.2px solid #000;
+            padding: 6px 8px;
+            vertical-align: middle;
+            font-weight: 600;
+            font-size: 11.5px;
+            line-height: 1.35;
+            background-color: #fff;
+        }
+        .header-cols-row .th-left {
+            width: 17%;
+            text-align: center;
+            border-left: 1.2px solid #000;
+            border-right: 1.2px solid #000;
+            padding: 5px 5px;
+        }
+        .header-cols-row .th-right {
+            width: 83%;
+            text-align: center;
+            border-right: 1.2px solid #000;
+            font-size: 12px;
+        }
+
+        /* Table Body & Cells */
+        .diary-table tbody tr.filler-row {
+            height: 100%;
+        }
+        .diary-table tbody tr.filler-row td {
+            padding: 0;
+        }
+        .diary-table td {
+            padding: 4px 8px;
+            vertical-align: top;
+            border-top: none;
+            border-bottom: none;
+        }
+        .td-left {
+            width: 17%;
+            padding: 4px 5px !important;
+            font-size: 11px;
+            border-left: 1.2px solid #000;
+            border-right: 1.2px solid #000;
+            text-align: center;
+        }
+        .td-left .date-label {
+            font-weight: 500;
+            margin-bottom: 2px;
+        }
+        .td-left .date-val {
+            font-weight: 600;
+            margin-bottom: 4px;
+        }
+        .td-left .time-val {
+            font-size: 11px;
+            margin-bottom: 4px;
+        }
+        .td-left .action-tag {
+            font-weight: 500;
+            margin-top: 4px;
+            display: block;
+            line-height: 1.3;
+            word-wrap: break-word;
+        }
+
+        .td-right {
+            width: 83%;
+            font-size: 12px;
+            text-align: justify;
+            border-right: 1.2px solid #000;
+        }
+        .td-right .para-number {
+            text-align: center;
+            font-weight: 600;
+            font-size: 12.5px;
+            margin: 6px 0 3px 0;
+        }
+        .td-right .para-body {
+            white-space: pre-wrap;
+            line-height: 1.48;
+            margin-bottom: 4px;
+        }
+
+        /* Embedded Supporting Documents and Images */
+        .evidence-container {
+            margin: 8px 0;
+            text-align: center;
+            page-break-inside: avoid;
+        }
+        .evidence-image-box {
+            display: inline-block;
+            max-width: 100%;
+            border: 1px solid #333;
+            padding: 3px;
+            background: #fff;
+            margin: 4px 0;
+        }
+        .evidence-img {
+            max-width: 100%;
+            height: auto;
+            max-height: 380px;
+            object-fit: contain;
+            display: block;
+            margin: 0 auto;
+        }
+        .evidence-refs {
+            margin-top: 6px;
+            padding: 4px 8px;
+            border: 1px solid #777;
+            font-size: 11px;
+            background: #fdfdfd;
+        }
+
+        /* Submission & Signature Area */
+        .submission-block {
+            margin-top: 14px;
+            margin-bottom: 6px;
+            display: flex;
+            justify-content: flex-end;
+            page-break-inside: avoid;
+        }
+        .submission-inner {
+            text-align: center;
+            min-width: 170px;
+            line-height: 1.4;
+            font-size: 12px;
+        }
+        .sub-word {
+            font-weight: 600;
+            margin-bottom: 3px;
+        }
+        .signature-img {
+            max-height: 48px;
+            max-width: 140px;
+            object-fit: contain;
+            display: block;
+            margin: 2px auto 4px auto;
+        }
+        .sub-officer {
+            font-weight: 500;
+        }
+        .sub-date {
+            font-size: 11.5px;
+        }
+        .sub-rank {
+            font-weight: 500;
+        }
+        .sub-station {
+            font-weight: 500;
+        }
+    </style>
+</head>
+<body>
+
+{% for diary in diaries %}
+<div class="diary-page">
+    <table class="diary-table">
+        <colgroup>
+            <col style="width: 17%;">
+            <col style="width: 83%;">
+        </colgroup>
+        <thead>
+            <tr class="header-meta-row">
+                <th colspan="2" class="th-meta-container">
+                    <div class="official-header">
+                        <div class="header-row-1">
+                            <div class="col-left">अनुसूची 47, प्रपत्र संख्या 120 अ</div>
+                            <div class="col-right">{{ diary.supplement_label or '' }}</div>
+                        </div>
+                        <div class="header-row-2">
+                            <div class="col-left-group">
+                                <div>आ०ह० प्रपत्र संख्या 30 अ</div>
+                                <div>(नियम-164)</div>
+                            </div>
+                            <div class="col-right-group">
+                                <div class="diary-no-bold">केस-दैनिक सं0 {{ diary.diary_number }}</div>
+                                <div>विशेष रिपोर्ट{% if diary.special_case_no %}: {{ diary.special_case_no }}{% endif %}</div>
+                            </div>
+                        </div>
+                        <div class="header-row-3">
+                            <div>थाना- {{ diary.police_station }} &nbsp;&nbsp;&nbsp;&nbsp; जिला- {{ diary.district }}</div>
+                            <div>प्रथम इत्तिला रिपोर्ट सं- {{ diary.fir_number }} &nbsp;&nbsp;&nbsp;&nbsp; तिथि- {{ diary.fir_date }}</div>
+                        </div>
+                        <div class="header-row-4">
+                            <div>घटना की तिथि और स्थान- {{ diary.incident_date or 'पूर्ववत' }}, {{ diary.incident_place or 'पूर्ववत' }}</div>
+                            <div>धारा- {{ diary.acts_and_sections }}</div>
+                        </div>
+                    </div>
+                </th>
+            </tr>
+            <tr class="header-cols-row">
+                <th class="th-left">किस तिथि को (समय सहित) कार्रवाई की गई और किन-किन स्थान पर जाकर देखा गया</th>
+                <th class="th-right">अन्वेषण का अभिलेख</th>
+            </tr>
+        </thead>
+        <tbody>
+            {% for entry in diary.entries %}
+            <tr>
+                <td class="td-left">
+                    {% if loop.first and entry.date %}
+                    <div class="date-label">दिनांक</div>
+                    <div class="date-val">{{ entry.date }}</div>
+                    {% elif entry.date and (loop.index0 > 0 and diary.entries[loop.index0 - 1].date != entry.date) %}
+                    <div class="date-val">{{ entry.date }}</div>
+                    {% endif %}
+                    {% if entry.time %}
+                    <div class="time-val">{{ entry.time }}</div>
+                    {% endif %}
+                    {% if entry.title %}
+                    <span class="action-tag">{{ entry.title }}</span>
+                    {% elif entry.action_location %}
+                    <span class="action-tag">{{ entry.action_location }}</span>
+                    {% endif %}
+                </td>
+                <td class="td-right">
+                    <div class="para-number">{{ entry.para_number }}</div>
+                    <div class="para-body">{{ entry.content }}</div>
+                    {% if entry.images %}
+                    <div class="evidence-gallery evidence-container">
+                        {% for img in entry.images %}
+                        <div class="evidence-image-box">
+                            <img src="{{ img }}" alt="संलग्न साक्ष्य" class="evidence-img" />
+                        </div>
+                        {% endfor %}
+                    </div>
+                    {% endif %}
+                    {% if entry.evidence_refs %}
+                    <div class="evidence-refs">
+                        {% for ref in entry.evidence_refs %}
+                        <div>संलग्न साक्ष्य [{{ ref.type or 'दस्तावेज' }}]: {{ ref.evidenceId or '' }} — {{ ref.filename or ref.url }}</div>
+                        {% endfor %}
+                    </div>
+                    {% endif %}
+                    {% if loop.last %}
+                    <div class="submission-block">
+                        <div class="submission-inner">
+                            <div class="sub-word">समर्पित</div>
+                            {% if diary.locking_signature %}
+                            {% set sig_data = diary.locking_signature.base64 if diary.locking_signature is mapping and diary.locking_signature.base64 else (diary.locking_signature.signatureUrl if diary.locking_signature is mapping and diary.locking_signature.signatureUrl else (diary.locking_signature if diary.locking_signature is string else '')) %}
+                            {% if sig_data %}
+                            <img src="{{ sig_data }}" alt="हस्ताक्षर" class="signature-img" />
+                            {% endif %}
+                            {% endif %}
+                            {% if diary.investigating_officer_name and diary.investigating_officer_name != '[अनुसंधानकर्ता]' %}
+                            <div class="sub-officer">({{ diary.investigating_officer_name }})</div>
+                            {% endif %}
+                            <div class="sub-date">{{ diary.submission_date or diary.diary_date or diary.fir_date }}</div>
+                            <div class="sub-rank">{{ diary.investigating_officer_rank or 'पु०अ०नि०' }}</div>
+                            <div class="sub-station">{{ diary.police_station }} थाना</div>
+                        </div>
+                    </div>
+                    {% endif %}
+                </td>
+            </tr>
+            {% endfor %}
+            <tr class="filler-row">
+                <td class="td-left"></td>
+                <td class="td-right"></td>
+            </tr>
+        </tbody>
+    </table>
+</div>
+{% endfor %}
+
+</body>
+</html>
