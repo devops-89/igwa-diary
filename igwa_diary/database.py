@@ -274,7 +274,8 @@ def clean_keys(d: Dict[str, Any]) -> Dict[str, Any]:
 # Document Builders & Persistence (NestJS Schema Conforming)
 # ==============================================================================
 
-def build_case_document(meta: FIRMetadata, raw_payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+def build_case_document(meta: FIRMetadata, raw_payload: Optional[Dict[str, Any]] = None, *,
+                        user_id: Optional[str] = None) -> Dict[str, Any]:
     """
     Constructs a MongoDB 'cases' collection document matching the NestJS Case entity exactly.
     Handles the 13 specified fields:
@@ -365,7 +366,7 @@ def build_case_document(meta: FIRMetadata, raw_payload: Optional[Dict[str, Any]]
     case_preview = to_multilingual(preview_text)
 
     # 13. User Assignments (NestJS Schema references)
-    assigned_to_id = raw.get("assignedtoid") or raw.get("assigned_to_id") or raw.get("userid") or raw.get("user_id") or DEFAULT_USER_ID
+    assigned_to_id = user_id or raw.get("assignedtoid") or raw.get("assigned_to_id") or raw.get("userid") or raw.get("user_id") or DEFAULT_USER_ID
     try:
         assigned_to_oid = ObjectId(assigned_to_id)
     except Exception:
@@ -398,6 +399,9 @@ def build_case_document(meta: FIRMetadata, raw_payload: Optional[Dict[str, Any]]
         "__v": 0
     }
 
+    if user_id is not None:
+        doc["createdById"] = user_id
+
     # Store full metadata backup for lossless fidelity
     doc["rawFirMetadata"] = meta.model_dump(exclude_none=True)
 
@@ -411,7 +415,16 @@ def _place_names(value: Any) -> set:
     return names - {""}
 
 
-def find_case_for_fir(case_data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+def case_access_filter(user_id: str) -> Dict[str, Any]:
+    """Use explicit ownership, or a known assignment on legacy cases."""
+    identities = [user_id, ObjectId(user_id)]
+    access = [{"createdById": {"$in": identities}}]
+    if user_id != DEFAULT_USER_ID:
+        access.append({"createdById": None, "assignedToId": {"$in": identities}})
+    return {"deletedAt": None, "$or": access}
+
+
+def find_case_for_fir(case_data: Dict[str, Any], user_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
     """
     The existing case of this FIR. FIR numbers repeat between police stations, so the
     police station and district must match as well.
@@ -419,7 +432,10 @@ def find_case_for_fir(case_data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     fir_no = case_data.get("firNumber")
     if not fir_no:
         return None
-    for case in get_db()["cases"].find({"firNumber": fir_no, "deletedAt": None}):
+    query = {"firNumber": fir_no, "deletedAt": None}
+    if user_id is not None:
+        query.update(case_access_filter(user_id))
+    for case in get_db()["cases"].find(query):
         if all(_place_names(case.get(key)) & _place_names(case_data.get(key))
                for key in ("policeStation", "district")):
             return case
@@ -434,6 +450,8 @@ def create_case_diary_once(
     diary: CaseDiary,
     diary_id: str,
     pdf_path: Optional[str] = None,
+    *,
+    user_id: Optional[str] = None,
 ) -> Tuple[Optional[str], Optional[Dict[str, Any]], bool]:
     """
     Saves the case and its first diary, unless the FIR's case already has a diary: then
@@ -442,7 +460,7 @@ def create_case_diary_once(
     """
     with _fir_creation_lock:
         try:
-            case = find_case_for_fir(case_data)
+            case = find_case_for_fir(case_data, user_id)
             if case:
                 latest = list(
                     get_db()["case_diaries"]
@@ -451,7 +469,7 @@ def create_case_diary_once(
                 )
                 if latest:
                     return str(case["_id"]), latest[0], False
-            case_id, _ = save_case_to_mongodb(case_data)
+            case_id, _ = save_case_to_mongodb(case_data, user_id=user_id)
         except Exception as e:
             logger.warning(f"MongoDB case save error: {e}")
             return None, None, False
@@ -460,7 +478,7 @@ def create_case_diary_once(
             try:
                 save_case_diary_to_mongodb(
                     case_id=case_id, diary_no=1, diary=diary,
-                    download_url=None, pdf_path=pdf_path, diary_id=diary_id,
+                    download_url=None, pdf_path=pdf_path, diary_id=diary_id, user_id=user_id,
                 )
             except Exception as e:
                 logger.warning(f"MongoDB diary save error: {e}")
@@ -470,7 +488,9 @@ def create_case_diary_once(
 
 def save_case_to_mongodb(
     case_data: Dict[str, Any],
-    case_id: Optional[str] = None
+    case_id: Optional[str] = None,
+    *,
+    user_id: Optional[str] = None,
 ) -> Tuple[str, Dict[str, Any]]:
     """
     Saves or updates case metadata in the 'cases' collection.
@@ -480,14 +500,19 @@ def save_case_to_mongodb(
     cases_coll = db["cases"]
     now = datetime.datetime.utcnow()
 
+    access = case_access_filter(user_id) if user_id is not None else {}
+    ownership_fields = {"createdById", "assignedToId", "assignedTo", "assignedById",
+                        "assignedBy", "assignedAt"} if user_id is not None else set()
+    immutable_fields = {"_id", "createdAt"} | ownership_fields
+
     # If case_id is provided, try to update existing case
     if case_id:
         try:
             oid = ObjectId(case_id)
             case_data["updatedAt"] = now
-            update_fields = {k: v for k, v in case_data.items() if k not in ["_id", "createdAt"]}
-            cases_coll.update_one({"_id": oid}, {"$set": update_fields})
-            existing = cases_coll.find_one({"_id": oid})
+            update_fields = {k: v for k, v in case_data.items() if k not in immutable_fields}
+            cases_coll.update_one({"_id": oid, **access}, {"$set": update_fields})
+            existing = cases_coll.find_one({"_id": oid, **access})
             if existing:
                 return str(existing["_id"]), existing
         except Exception as e:
@@ -495,14 +520,15 @@ def save_case_to_mongodb(
 
     # Check if this FIR already has a case (same number, police station and district)
     fir_no = case_data.get("firNumber")
-    existing = find_case_for_fir(case_data)
+    existing = find_case_for_fir(case_data, user_id)
     if existing:
         oid = existing["_id"]
-        update_fields = {k: v for k, v in case_data.items() if k not in ["_id", "createdAt"]}
+        update_fields = {k: v for k, v in case_data.items() if k not in immutable_fields}
         update_fields["updatedAt"] = now
-        cases_coll.update_one({"_id": oid}, {"$set": update_fields})
-        existing.update(update_fields)
-        return str(oid), existing
+        result = cases_coll.update_one({"_id": oid, **access}, {"$set": update_fields})
+        if result.matched_count:
+            existing.update(update_fields)
+            return str(oid), existing
 
     # Otherwise insert fresh case
     if "_id" not in case_data:
@@ -667,11 +693,14 @@ def get_diary_from_mongodb(diary_id: str) -> Optional[Dict[str, Any]]:
         return None
 
 
-def get_case_from_mongodb(case_id: str) -> Optional[Dict[str, Any]]:
+def get_case_from_mongodb(case_id: str, *, user_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
     """Retrieves a case document from 'cases' by ID string."""
     try:
         db = get_db()
-        return db["cases"].find_one({"_id": ObjectId(case_id)})
+        query = {"_id": ObjectId(case_id)}
+        if user_id is not None:
+            query.update(case_access_filter(user_id))
+        return db["cases"].find_one(query)
     except Exception as e:
         logger.error(f"Error fetching case {case_id}: {e}")
         return None
@@ -1222,7 +1251,9 @@ def update_progress_entry_in_mongodb(
         for eid in evidence_ids:
             if eid and eid not in seen:
                 seen.add(eid)
-                evd = get_evidence_by_id(eid)
+                evd = get_evidence_by_id(
+                    eid, case_id=diary_doc["caseId"] if diary_doc else None,
+                )
                 if evd:
                     unique_ids.append(eid)
                     resolved_urls.append({
@@ -1618,14 +1649,17 @@ def list_evidence_for_case(
     return list(db["evidences"].find(query).sort("uploadedAt", 1))
 
 
-def get_evidence_by_id(evidence_identifier: str) -> Optional[Dict[str, Any]]:
+def get_evidence_by_id(evidence_identifier: str, *, case_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
     """Finds evidence by either custom evidenceId (EVD-...) or MongoDB ObjectId."""
     db = get_db()
-    doc = db["evidences"].find_one({"evidenceId": str(evidence_identifier), "deletedAt": None})
+    query = {"deletedAt": None}
+    if case_id is not None:
+        query["caseId"] = str(case_id)
+    doc = db["evidences"].find_one({"evidenceId": str(evidence_identifier), **query})
     if doc:
         return doc
     try:
-        return db["evidences"].find_one({"_id": ObjectId(evidence_identifier), "deletedAt": None})
+        return db["evidences"].find_one({"_id": ObjectId(evidence_identifier), **query})
     except Exception:
         return None
 

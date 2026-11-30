@@ -13,6 +13,7 @@ import unittest
 import urllib.error
 from unittest import mock
 
+from diary_test_support import JWT_ENV, token
 from igwa_diary.api import app
 from igwa_diary.models import PARAPHRASE_MAX_CHARS
 
@@ -27,7 +28,10 @@ def post(body, path=URL, content_type="application/json"):
     scope = {
         "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST",
         "scheme": "http", "path": path, "raw_path": path.encode(), "query_string": b"", "root_path": "",
-        "headers": [(b"content-type", content_type.encode()), (b"content-length", str(len(raw)).encode())],
+        "headers": [
+            (b"content-type", content_type.encode()), (b"content-length", str(len(raw)).encode()),
+            (b"cookie", f"accessToken={token()}".encode()), (b"x-csrf-protection", b"1"),
+        ],
         "client": ("test", 1), "server": ("test", 80),
     }
     sent = []
@@ -62,6 +66,7 @@ class ParaphraseTestCase(unittest.TestCase):
 
     def setUp(self):
         env = mock.patch.dict(os.environ, {
+            **JWT_ENV,
             "LLM_PROVIDER": "gemini", "LLM_API_KEY": "", "GEMINI_API_KEY": FAKE_KEY, "LLM_MODEL": "test-model",
         })
         env.start()

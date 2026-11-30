@@ -5,6 +5,9 @@ Tests dynamic extraction, generation, parallel MongoDB storage, and PDF streamin
 
 import unittest
 import asyncio
+import datetime
+from zoneinfo import ZoneInfo
+from diary_test_support import IsolatedDiaryTest, USER_A
 from igwa_diary import extract_metadata, generate_case_diary, get_diary_markdown, get_diary_html, get_diary_pdf
 from igwa_diary.bns_mapper import map_ipc_section, map_crpc_section
 from igwa_diary.models import FIRMetadata, CaseDiary
@@ -58,7 +61,7 @@ RAW_OCR_SARAN_813 = """
 """
 
 
-class TestDynamicCaseDiary(unittest.TestCase):
+class TestDynamicCaseDiary(IsolatedDiaryTest):
 
     def test_bns_mappings(self):
         """Verify statutory section mapping between legacy and modern criminal laws."""
@@ -140,21 +143,21 @@ class TestDynamicCaseDiary(unittest.TestCase):
     def test_app_team_ocr_payload_flow(self):
         """Verify end-to-end 13-field OCR payload → parallel DB save + diary generation."""
         payload = FIRPayload(**{
-            "fir Number":         "FIR-UNITTEST/2026",
-            "Police station":     "सिगरा",
-            "District":           "वाराणसी",
-            "Case Number":        "कांड सं० UNIT/2026",
-            "FIR Date":           "2026-11-20",
-            "Case type":          "CRIMINAL",
-            "Incident Date":      "2026-11-19",
-            "Incident location.": "लहुराबीर मार्केट, वाराणसी",
-            "legal section":      "धारा 303(2) BNS",
-            "Complaint name":     "अजय कुमार",
-            "accused persons":    ["दीपक शर्मा"],
-            "fir Document":       "https://example.com/fir.pdf",
+            "firNumber":         "FIR-UNITTEST/2026",
+            "policeStation":     "सिगरा",
+            "district":           "वाराणसी",
+            "caseNumber":        "कांड सं० UNIT/2026",
+            "fIRDate":           "2026-11-20",
+            "caseType":          "CRIMINAL",
+            "incidentDate":      "2026-11-19",
+            "incidentLocation": "लहुराबीर मार्केट, वाराणसी",
+            "legalSection":      "धारा 303(2) BNS",
+            "complaintName":     "अजय कुमार",
+            "accusedPersons":    ["दीपक शर्मा"],
+            "firDocument":       "https://example.com/fir.pdf",
             "title":              "चोरी की प्राथमिकी",
         })
-        res = asyncio.run(process_fir_payload(payload))
+        res = asyncio.run(process_fir_payload(payload, USER_A))
         self.assertTrue(res.success)
         self.assertIsNotNone(res.case_id)
         self.assertIsNotNone(res.diary_id)
@@ -166,7 +169,7 @@ class TestDynamicCaseDiary(unittest.TestCase):
         self.assertTrue(res.db_saved)
 
         # Verify PDF download by diary_id
-        pdf_resp = download_pdf(res.diary_id)
+        pdf_resp = download_pdf(res.diary_id, USER_A)
         self.assertEqual(pdf_resp.status_code, 200)
         self.assertEqual(pdf_resp.media_type, "application/pdf")
         self.assertTrue(len(pdf_resp.body) > 1000)
@@ -232,20 +235,20 @@ class TestDynamicCaseDiary(unittest.TestCase):
         from igwa_diary.database import get_db
         from bson import ObjectId
 
-        client = TestClient(app)
+        client = self.client()
 
         # 1. Create Case + Diary 01
         res = client.post("/python/api/process-fir-payload", json={
-            "fir Number": "TEST-118/21",
-            "Police station": "कसबा",
-            "District": "पूर्णियाँ",
-            "FIR Date": "05/10/24",
-            "Case type": "CRIMINAL",
-            "Incident Date": "15/06/21",
-            "Incident location.": "कसबा पेट्रोल पंप से पहले में रोड",
-            "legal section": "392/401/413 IPC",
-            "Complaint name": "मो० रिजवान",
-            "accused persons": ["चंदन तिवारी"],
+            "firNumber": "TEST-118/21",
+            "policeStation": "कसबा",
+            "district": "पूर्णियाँ",
+            "fIRDate": datetime.datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%d/%m/%y"),
+            "caseType": "CRIMINAL",
+            "incidentDate": "15/06/21",
+            "incidentLocation": "कसबा पेट्रोल पंप से पहले में रोड",
+            "legalSection": "392/401/413 IPC",
+            "complaintName": "मो० रिजवान",
+            "accusedPersons": ["चंदन तिवारी"],
         })
         self.assertEqual(res.status_code, 200)
         data = res.json()
@@ -289,6 +292,8 @@ class TestDynamicCaseDiary(unittest.TestCase):
             d1_after = client.get(f"/python/api/diary/{diary1_id}").json()
             self.assertEqual(len(d1_after["entries"]), 2)
             self.assertIn("अतिरिक्त अवलोकन", d1_after["entries"][1]["content"])
+
+            self.assertEqual(client.post(f"/python/api/diary/{diary1_id}/lock", json={}).status_code, 200)
 
             # TEST 3: Add multiple activities — creates ONE Diary 02 with continuous para numbering from (04)
             prog1 = client.post(f"/python/api/case/{case_id}/progress", json={
@@ -340,9 +345,6 @@ class TestDynamicCaseDiary(unittest.TestCase):
             diary3_id = prog_day3.json()["diary_id"]
             self.assertNotIn(diary3_id, [diary1_id, diary2_id])
 
-            # Lock Diary 01 last -> its closure takes the reserved number (03), leaving no gap
-            self.assertEqual(client.post(f"/python/api/diary/{diary1_id}/lock", json={}).status_code, 200)
-
             # TEST 6 & 7: Complete Case Diary JSON & PDF (3 diaries, continuous para numbering)
             comp_json = client.get(f"/python/api/case/{case_id}/complete-diary")
             self.assertEqual(comp_json.status_code, 200)
@@ -363,9 +365,9 @@ class TestDynamicCaseDiary(unittest.TestCase):
             })
             other_case_id = str(ObjectId())
             ch1 = client.get(f"/python/api/case/{case_id}/chat-history").json()
-            ch_other = client.get(f"/python/api/case/{other_case_id}/chat-history").json()
+            ch_other = client.get(f"/python/api/case/{other_case_id}/chat-history")
             self.assertEqual(ch1["count"], 1)
-            self.assertEqual(ch_other["count"], 0)
+            self.assertEqual(ch_other.status_code, 404)
         finally:
             db = get_db()
             db["cases"].delete_one({"_id": ObjectId(case_id)})
@@ -396,7 +398,7 @@ class TestDynamicCaseDiary(unittest.TestCase):
         try:
             from fastapi.testclient import TestClient
             from igwa_diary.api import app
-            client = TestClient(app)
+            client = self.client()
             resp = client.post("/python/api/case/000000000000000000000000/progress",
                                json={"progress": "   "})
             self.assertEqual(resp.status_code, 422)
@@ -410,7 +412,7 @@ class TestDynamicCaseDiary(unittest.TestCase):
             from igwa_diary.models import AddProgressRequest as APR
             import asyncio, fastapi
             try:
-                asyncio.run(add_case_progress("000000000000000000000000", APR(progress="   ")))
+                asyncio.run(add_case_progress("000000000000000000000000", APR(progress="   "), USER_A))
             except fastapi.HTTPException as he:
                 self.assertEqual(he.status_code, 422)
             except Exception:

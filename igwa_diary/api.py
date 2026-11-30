@@ -13,7 +13,6 @@ from fastapi import FastAPI, APIRouter, HTTPException, Request, Response, Upload
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field
 from typing import List, Optional, Any
 import os
@@ -34,6 +33,7 @@ try:
 except ImportError:
     pass
 
+from igwa_diary.auth import AuthenticatedRoute, AuthenticatedUser, trusted_origins
 from igwa_diary.models import (
     FIRMetadata, ApiResponse, CaseDiaryResponse, DiaryEntryResponse,
     AddProgressRequest, UpdateProgressRequest, LockDiaryRequest, ChatMessageRequest,
@@ -118,11 +118,12 @@ app = FastAPI(
     version="3.0.0"
 )
 
+app.state.diary_origins = trusted_origins()
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=app.state.diary_origins,
     allow_credentials=True,
-    allow_methods=["*"],
+    allow_methods=["GET", "POST", "PUT"],
     allow_headers=["*"],
 )
 
@@ -263,7 +264,37 @@ def health():
 # Main Router
 # ==============================================================================
 
-router = APIRouter()
+router = APIRouter(route_class=AuthenticatedRoute)
+
+
+def _require_case(case_id: str, authenticated_user: str) -> Dict[str, Any]:
+    case = get_case_from_mongodb(case_id, user_id=authenticated_user)
+    if not case:
+        raise HTTPException(404, "Case not found.")
+    return case
+
+
+def _require_diary(diary_id: str, authenticated_user: str, *, case_id: Optional[str] = None,
+                   detail: str = "Case diary not found.") -> Dict[str, Any]:
+    diary = get_diary_from_mongodb(diary_id)
+    if (not diary or diary.get("deletedAt") is not None
+            or (case_id is not None and diary.get("caseId") != case_id)
+            or not get_case_from_mongodb(diary.get("caseId"), user_id=authenticated_user)):
+        raise HTTPException(404, detail)
+    return diary
+
+
+def _require_entry(entry_id: str, authenticated_user: str, *, case_id: Optional[str] = None,
+                   diary_id: Optional[str] = None) -> None:
+    entry = (get_db()["case_diary_entries"].find_one({"_id": ObjectId(entry_id), "deletedAt": None})
+             if ObjectId.is_valid(entry_id) else None)
+    if (not entry or not entry.get("caseDiaryId")
+            or (diary_id is not None and entry["caseDiaryId"] != diary_id)):
+        raise HTTPException(404, "Progress entry not found.")
+    diary = _require_diary(entry["caseDiaryId"], authenticated_user, case_id=case_id,
+                           detail="Progress entry not found.")
+    if entry.get("caseId") and entry["caseId"] != diary.get("caseId"):
+        raise HTTPException(404, "Progress entry not found.")
 
 
 def _diary_response(diary) -> CaseDiaryResponse:
@@ -319,7 +350,7 @@ def _existing_diary_response(case_id: str, diary_doc: Dict[str, Any]) -> ApiResp
         "created: the latest diary is returned with `diary_reused` = true."
     )
 )
-async def process_fir_payload(payload: FIRPayload):
+async def process_fir_payload(payload: FIRPayload, authenticated_user: AuthenticatedUser):
     """
     Accepts the 13-field OCR FIR payload, generates Case Diary 01 and saves it.
     """
@@ -333,7 +364,7 @@ async def process_fir_payload(payload: FIRPayload):
             raise HTTPException(status_code=400, detail="Could not parse FIR metadata from payload.")
 
         # Build the MongoDB 'cases' document matching the NestJS Case entity schema
-        case_data = build_case_document(meta, raw_payload=raw)
+        case_data = build_case_document(meta, raw_payload=raw, user_id=authenticated_user)
 
         def _generate_diary():
             diary = generator.generate(meta, diary_number="01", use_bns_modern=True)
@@ -348,7 +379,8 @@ async def process_fir_payload(payload: FIRPayload):
         # ------------------------------------------------------------------
         diary_id = str(ObjectId())
         case_id, existing_diary, db_saved = await asyncio.to_thread(
-            create_case_diary_once, case_data, diary, diary_id, _pdf_cache_path(diary_id)
+            create_case_diary_once, case_data, diary, diary_id, _pdf_cache_path(diary_id),
+            user_id=authenticated_user,
         )
 
         if existing_diary:
@@ -421,17 +453,14 @@ async def process_fir_payload(payload: FIRPayload):
     summary="Download Form 120A PDF by Diary ID (Flutter)",
     description="Returns the court-admissible Bihar Police Schedule 47 Form 120A PDF for the given `diary_id`."
 )
-def download_pdf(diary_id: str):
+def download_pdf(diary_id: str, authenticated_user: AuthenticatedUser):
     """
     Retrieval order:
     1. In-memory cache (instant)
     2. Disk cache  output/diaries/<diary_id>.v2.pdf
     3. MongoDB reconstruction on demand
-    4. Older disk file output/diaries/<diary_id>.pdf, only if no diary record is found
     """
-    # Diary IDs are ObjectIds; anything else must never reach the file system.
-    if not ObjectId.is_valid(diary_id):
-        raise HTTPException(status_code=404, detail="Case Diary PDF not found.")
+    diary_doc = _require_diary(diary_id, authenticated_user, detail="Case Diary PDF not found.")
 
     generation = _PDF_CACHE_GENERATION.get(diary_id, 0)
 
@@ -451,9 +480,7 @@ def download_pdf(diary_id: str):
         return _pdf_response(pdf_bytes, filename)
 
     # 3. DB reconstruction (always uses persisted entries, evidence, & lock signature)
-    diary_doc = None
     try:
-        diary_doc = get_diary_from_mongodb(diary_id)
         if diary_doc:
             case_doc = get_case_from_mongodb(diary_doc.get("caseId"))
             if case_doc:
@@ -473,12 +500,6 @@ def download_pdf(diary_id: str):
                 return _pdf_response(pdf_bytes, filename)
     except Exception as e:
         logger.error(f"DB PDF reconstruction error for {diary_id}: {e}")
-
-    # 4. PDF of a diary that was never saved to the database
-    legacy_path = os.path.join(OUTPUT_DIR, f"{diary_id}.pdf")
-    if not diary_doc and os.path.exists(legacy_path):
-        with open(legacy_path, "rb") as f:
-            return _pdf_response(f.read(), f"case_diary_{diary_id}.pdf")
 
     raise HTTPException(status_code=404, detail="Case Diary PDF not found.")
 
@@ -501,11 +522,12 @@ def _pdf_response(pdf_bytes: bytes, filename: str) -> Response:
     "/case/{case_id}/diaries",
     summary="List all Diaries for a Case"
 )
-def list_case_diaries(case_id: str):
+def list_case_diaries(case_id: str, authenticated_user: AuthenticatedUser):
     """
     Returns all generated diary records (with download URLs, dates, and lock status) for a given `case_id`.
     `pdf_url` / `download_url` are null while `pdf_status` is `outdated`.
     """
+    _require_case(case_id, authenticated_user)
     try:
         db = get_db()
         diaries = []
@@ -540,14 +562,12 @@ def list_case_diaries(case_id: str):
     "/diary/{diary_id}",
     summary="Get Diary Details & Paragraph Entries"
 )
-def get_diary_details(diary_id: str):
+def get_diary_details(diary_id: str, authenticated_user: AuthenticatedUser):
     """
     Returns diary metadata, lock status, download URL, and all paragraph entries for a `diary_id`.
     The download URLs are null while `pdf_status` is `outdated`.
     """
-    diary_doc = get_diary_from_mongodb(diary_id)
-    if not diary_doc:
-        raise HTTPException(status_code=404, detail="Case diary not found.")
+    diary_doc = _require_diary(diary_id, authenticated_user)
 
     entries = []
     entry_docs = get_entries_for_diary_from_mongodb(diary_id)
@@ -601,11 +621,9 @@ def get_diary_details(diary_id: str):
     "/case/{case_id}/complete-diary",
     summary="Get Complete Case Diary by Case ID (JSON)"
 )
-def get_complete_case_diary_json(case_id: str):
+def get_complete_case_diary_json(case_id: str, authenticated_user: AuthenticatedUser):
     """Returns all daily diaries and their entries for `case_id` in chronological order."""
-    case_doc = get_case_from_mongodb(case_id)
-    if not case_doc:
-        raise HTTPException(status_code=404, detail="Case not found.")
+    case_doc = _require_case(case_id, authenticated_user)
 
     db = get_db()
     diary_docs = list(db["case_diaries"].find({"caseId": str(case_id), "deletedAt": None}).sort("diaryNo", 1))
@@ -637,11 +655,9 @@ def get_complete_case_diary_json(case_id: str):
     "/case/{case_id}/complete-diary/pdf",
     summary="Get Complete Case Diary by Case ID (PDF)"
 )
-def get_complete_case_diary_pdf_endpoint(case_id: str):
+def get_complete_case_diary_pdf_endpoint(case_id: str, authenticated_user: AuthenticatedUser):
     """Combines all chronological daily diaries for `case_id` into one official Form 120A PDF."""
-    case_doc = get_case_from_mongodb(case_id)
-    if not case_doc:
-        raise HTTPException(status_code=404, detail="Case not found.")
+    case_doc = _require_case(case_id, authenticated_user)
 
     db = get_db()
     diary_docs = list(db["case_diaries"].find({"caseId": str(case_id), "deletedAt": None}).sort("diaryNo", 1))
@@ -697,7 +713,7 @@ _PROGRESS_RESPONSES = {
     summary="Add Investigation Progress (Auto-resolves Date-wise Diary)",
     responses=_PROGRESS_RESPONSES,
 )
-def add_case_progress(case_id: str, req: AddProgressRequest):
+def add_case_progress(case_id: str, req: AddProgressRequest, authenticated_user: AuthenticatedUser):
     """
     Adds an investigation progress entry for `case_id`.
 
@@ -717,9 +733,7 @@ def add_case_progress(case_id: str, req: AddProgressRequest):
     if not req.progress or not req.progress.strip():
         raise HTTPException(status_code=422, detail="progress cannot be empty or whitespace.")
 
-    case_doc = get_case_from_mongodb(case_id)
-    if not case_doc:
-        raise HTTPException(status_code=404, detail="Case not found.")
+    _require_case(case_id, authenticated_user)
 
     # --- Auto-generate date and time from server clock (Asia/Kolkata) ---
     try:
@@ -744,7 +758,7 @@ def add_case_progress(case_id: str, req: AddProgressRequest):
             activity_time=auto_time,
             action_location=title,          # title goes into left-column action_location
             evidence_ids=[],
-            created_by=None,
+            created_by=authenticated_user,
             diary_id=None,
             title=title,
         )
@@ -782,27 +796,23 @@ def add_case_progress(case_id: str, req: AddProgressRequest):
     summary="Add Investigation Progress to a Diary",
     responses=_PROGRESS_RESPONSES,
 )
-def add_diary_progress(diary_id: str, req: AddProgressRequest):
+def add_diary_progress(diary_id: str, req: AddProgressRequest, authenticated_user: AuthenticatedUser):
     """
     Adds progress to the case of `diary_id`. The entry goes to today's open diary (or, if that
     is locked, the next date's), which may differ from `diary_id`; see `diary_id` in the response.
     """
-    diary_doc = get_diary_from_mongodb(diary_id)
-    if not diary_doc:
-        raise HTTPException(status_code=404, detail="Case diary not found.")
+    diary_doc = _require_diary(diary_id, authenticated_user)
     req_copy = req.model_copy(update={"diary_id": diary_id})
-    return add_case_progress(str(diary_doc["caseId"]), req_copy)
+    return add_case_progress(str(diary_doc["caseId"]), req_copy, authenticated_user)
 
 
 @router.get(
     "/diary/{diary_id}/progress",
     summary="Retrieve Investigation Progress & History for a Diary"
 )
-def get_diary_progress(diary_id: str):
+def get_diary_progress(diary_id: str, authenticated_user: AuthenticatedUser):
     """Returns all investigation progress entries and their edit history for `diary_id`."""
-    diary_doc = get_diary_from_mongodb(diary_id)
-    if not diary_doc:
-        raise HTTPException(status_code=404, detail="Case diary not found.")
+    diary_doc = _require_diary(diary_id, authenticated_user)
 
     entries = get_entries_for_diary_from_mongodb(diary_id)
     items = []
@@ -838,8 +848,9 @@ def get_diary_progress(diary_id: str):
     "/progress/{entry_id}",
     summary="Update Investigation Progress Entry (if Diary is OPEN)"
 )
-def update_progress(entry_id: str, req: UpdateProgressRequest):
+def update_progress(entry_id: str, req: UpdateProgressRequest, authenticated_user: AuthenticatedUser):
     """Updates an existing investigation progress entry. Blocked if the diary is LOCKED."""
+    _require_entry(entry_id, authenticated_user)
     try:
         updated = update_progress_entry_in_mongodb(
             entry_id=entry_id,
@@ -848,7 +859,7 @@ def update_progress(entry_id: str, req: UpdateProgressRequest):
             activity_date=req.activity_date,
             activity_time=req.activity_time,
             evidence_ids=req.evidence_ids,
-            updated_by=req.updated_by,
+            updated_by=authenticated_user,
             reason=req.reason,
         )
         diary_doc = get_diary_from_mongodb(updated["caseDiaryId"]) or {}
@@ -878,7 +889,7 @@ def update_progress(entry_id: str, req: UpdateProgressRequest):
     "/diary/{diary_id}/lock",
     summary="Explicitly Lock Case Diary with Signature"
 )
-def lock_diary(diary_id: str, req: LockDiaryRequest):
+def lock_diary(diary_id: str, req: LockDiaryRequest, authenticated_user: AuthenticatedUser):
     """
     Explicitly locks a Case Diary. Records timestamp, officer, digital signature,
     and audit trail, making that diary (only) read-only. Later progress goes to the
@@ -892,10 +903,11 @@ def lock_diary(diary_id: str, req: LockDiaryRequest):
     The cumulative case PDF and the final diary PDF are then uploaded. If only the upload fails, the diary
     stays locked, `pdf_status` is `failed` and `retry_pdf_url` publishes it.
     """
+    _require_diary(diary_id, authenticated_user)
     try:
         locked_doc = lock_diary_in_mongodb(
             diary_id=diary_id,
-            locked_by=req.locked_by,
+            locked_by=authenticated_user,
             officer_name=req.officer_name,
             officer_rank=req.officer_rank,
             signature_data=req.signature_data,
@@ -927,15 +939,13 @@ def lock_diary(diary_id: str, req: LockDiaryRequest):
     responses={404: {"description": "Case diary not found."},
                502: {"description": "The PDF could not be published; retry later."}},
 )
-def sync_diary_pdf(diary_id: str):
+def sync_diary_pdf(diary_id: str, authenticated_user: AuthenticatedUser):
     """
     Recovery for `pdf_status` = `failed` or `outdated`. Publishes the cumulative case PDF
     and this diary's PDF. Changes no diary content and never adds entries. PDFs that are
     already current are returned without a new upload.
     """
-    diary_doc = get_diary_from_mongodb(diary_id)
-    if not diary_doc:
-        raise HTTPException(status_code=404, detail="Case diary not found.")
+    diary_doc = _require_diary(diary_id, authenticated_user)
     pdf = _publish_pdfs(str(diary_doc.get("caseId")), diary_id)
     if "pdf_error" in pdf:
         raise HTTPException(status_code=502, detail=pdf["pdf_error"])
@@ -951,6 +961,7 @@ def sync_diary_pdf(diary_id: str):
     summary="Upload Evidence File (PDF, Image, Audio, Video, Document)"
 )
 async def upload_evidence(
+    authenticated_user: AuthenticatedUser,
     file: UploadFile = File(...),
     case_id: str = Form(...),
     diary_id: Optional[str] = Form(None),
@@ -963,16 +974,15 @@ async def upload_evidence(
     stores it safely using the unique ID (never raw original filename), and
     associates it with the case/diary/entry in MongoDB 'evidences'.
     """
-    case_doc = get_case_from_mongodb(case_id)
-    if not case_doc:
-        raise HTTPException(status_code=404, detail="Case not found.")
+    _require_case(case_id, authenticated_user)
 
     if diary_id:
-        d_doc = get_diary_from_mongodb(diary_id)
-        if not d_doc:
-            raise HTTPException(status_code=404, detail="Diary not found.")
+        d_doc = _require_diary(diary_id, authenticated_user, case_id=case_id, detail="Diary not found.")
         if d_doc.get("isLocked", False):
             raise HTTPException(status_code=403, detail="Cannot attach evidence to a LOCKED diary.")
+
+    if entry_id:
+        _require_entry(entry_id, authenticated_user, case_id=case_id, diary_id=diary_id)
 
     raw_bytes = await file.read()
     if not raw_bytes:
@@ -1010,7 +1020,7 @@ async def upload_evidence(
         local_path=local_path,
         diary_id=diary_id,
         entry_id=entry_id,
-        uploaded_by=user_id,
+        uploaded_by=authenticated_user,
         description=description,
     )
     return {
@@ -1036,10 +1046,14 @@ async def upload_evidence(
 )
 def get_case_evidence_list(
     case_id: str,
+    authenticated_user: AuthenticatedUser,
     diary_id: Optional[str] = Query(None),
     category: Optional[str] = Query(None),
 ):
     """Returns all evidence records associated with `case_id`."""
+    _require_case(case_id, authenticated_user)
+    if diary_id:
+        _require_diary(diary_id, authenticated_user, case_id=case_id)
     docs = list_evidence_for_case(case_id, diary_id=diary_id, category=category)
     return {
         "success": True,
@@ -1053,10 +1067,10 @@ def get_case_evidence_list(
     "/evidence/by-url",
     summary="Get Evidence Details by URL"
 )
-def get_evidence_details_by_url(url: str = Query(..., description="Evidence file URL")):
+def get_evidence_details_by_url(authenticated_user: AuthenticatedUser, url: str = Query(..., description="Evidence file URL")):
     """Retrieves evidence metadata matching the given URL."""
     doc = get_evidence_by_url(url)
-    if not doc:
+    if not doc or not get_case_from_mongodb(doc.get("caseId"), user_id=authenticated_user):
         raise HTTPException(status_code=404, detail="Evidence not found for the given URL.")
     return {"success": True, "evidence": _serialize_doc(doc)}
 
@@ -1065,10 +1079,10 @@ def get_evidence_details_by_url(url: str = Query(..., description="Evidence file
     "/evidence/{evidence_id}",
     summary="Get Individual Evidence Details by ID"
 )
-def get_evidence_details(evidence_id: str):
+def get_evidence_details(evidence_id: str, authenticated_user: AuthenticatedUser):
     """Retrieves metadata for a single evidence item by `evidenceId` or MongoDB `_id`."""
     doc = get_evidence_by_id(evidence_id)
-    if not doc:
+    if not doc or not get_case_from_mongodb(doc.get("caseId"), user_id=authenticated_user):
         raise HTTPException(status_code=404, detail="Evidence not found.")
     return {"success": True, "evidence": _serialize_doc(doc)}
 
@@ -1077,10 +1091,10 @@ def get_evidence_details(evidence_id: str):
     "/evidence/{evidence_id}/file",
     summary="Download / Stream Evidence File"
 )
-def download_evidence_file(evidence_id: str):
+def download_evidence_file(evidence_id: str, authenticated_user: AuthenticatedUser):
     """Streams the stored evidence file from local disk."""
     doc = get_evidence_by_id(evidence_id)
-    if not doc:
+    if not doc or not get_case_from_mongodb(doc.get("caseId"), user_id=authenticated_user):
         raise HTTPException(status_code=404, detail="Evidence not found.")
     local_path = doc.get("localPath")
     if not local_path or not os.path.exists(local_path):
@@ -1103,13 +1117,16 @@ def download_evidence_file(evidence_id: str):
     "/case/{case_id}/chat-history",
     summary="Save AI Chat Message for a Case"
 )
-def post_case_chat_message(case_id: str, req: ChatMessageRequest):
+def post_case_chat_message(case_id: str, req: ChatMessageRequest, authenticated_user: AuthenticatedUser):
     """Stores a chat message strictly scoped to `case_id` and `user_id`."""
+    _require_case(case_id, authenticated_user)
+    if req.diary_id:
+        _require_diary(req.diary_id, authenticated_user, case_id=case_id)
     doc = save_chat_message_to_mongodb(
         case_id=case_id,
         role=req.role,
         content=req.content,
-        user_id=req.user_id,
+        user_id=authenticated_user,
         diary_id=req.diary_id,
         metadata=req.metadata,
     )
@@ -1122,11 +1139,13 @@ def post_case_chat_message(case_id: str, req: ChatMessageRequest):
 )
 def get_case_chat_history(
     case_id: str,
+    authenticated_user: AuthenticatedUser,
     user_id: Optional[str] = Query(None),
     limit: int = Query(100, ge=1, le=500),
 ):
     """Retrieves AI conversation history strictly for `case_id` without mixing cases."""
-    docs = get_chat_history_from_mongodb(case_id=case_id, user_id=user_id, limit=limit)
+    _require_case(case_id, authenticated_user)
+    docs = get_chat_history_from_mongodb(case_id=case_id, user_id=authenticated_user, limit=limit)
     return {
         "success": True,
         "case_id": case_id,
@@ -1139,7 +1158,7 @@ def get_case_chat_history(
 # Paraphrasing API (stateless — no database access, nothing stored)
 # ==============================================================================
 
-class _NoInputEchoRoute(APIRoute):
+class _NoInputEchoRoute(AuthenticatedRoute):
     """Keeps FastAPI's 422 error shape but never echoes the submitted text back."""
 
     def get_route_handler(self):
