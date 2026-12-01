@@ -532,7 +532,47 @@ class DiaryEntryResponse(BaseModel):
 class CaseDiaryResponse(BaseModel):
     """Stripped-down diary object returned to the Flutter/App team."""
     diary_number: str                       = Field("01", description="Case Diary number")
+    summary: Optional[str] = Field(None, description="Saved diary summary")
     entries:      List[DiaryEntryResponse]  = Field(default_factory=list, description="Ordered list of diary paragraphs")
+
+
+class CaseListItem(BaseModel):
+    id: str
+    status: Optional[str]
+    title: Optional[str]
+    firNumber: Optional[str]
+    firDate: Optional[str]
+    firDocument: Optional[str]
+    policeStation: Optional[str]
+    district: Optional[str]
+    firRegisteredBy: Optional[str]
+    accusedPersons: list[str]
+    legalSections: list[str]
+    incidentDate: Optional[str]
+    incidentLocation: Optional[str]
+    assignedToId: Optional[str]
+    assignedAt: Optional[str]
+    assignedById: Optional[str]
+    casePreview: Optional[str]
+    summary: Optional[str]
+    casePdfUrl: Optional[str]
+    deletedAt: Optional[str]
+    createdAt: Optional[str]
+    updatedAt: Optional[str]
+
+
+class CaseListMeta(BaseModel):
+    total: int
+    page: int
+    limit: int
+    totalPages: int
+
+
+class CaseListResponse(BaseModel):
+    success: bool
+    statusCode: int
+    data: list[CaseListItem]
+    meta: CaseListMeta
 
 
 class ApiResponse(BaseModel):
@@ -588,11 +628,7 @@ class UpdateProgressRequest(BaseModel):
 
 class LockDiaryRequest(BaseModel):
     """Request schema to explicitly lock/close a Case Diary with digital signature."""
-    locked_by: Optional[str] = Field(None, description="Officer User ID locking the diary")
-    officer_name: Optional[str] = Field(None, description="Name of the locking officer")
-    officer_rank: Optional[str] = Field(None, description="Rank/Designation of the locking officer")
     signature_data: Optional[str] = Field(None, description="Digital signature string, hash, or base64 image")
-    remarks: Optional[str] = Field(None, description="Optional closing remarks")
 
 
 class ChatMessageRequest(BaseModel):

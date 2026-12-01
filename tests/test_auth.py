@@ -285,9 +285,10 @@ class TestCaseDiaryAuth(IsolatedDiaryTest):
                 "evidence_category": "OTHER",
             }, files={"files": ("note.txt", b"private evidence", "text/plain")})
             self.assertEqual(uploaded.status_code, 200, uploaded.text)
-            evidence = uploaded.json()
-            evidence_id = evidence["evidence_id"]
-            self.assertEqual(self.db.evidences.find_one({"evidenceId": evidence_id})["uploadedById"], USER_A)
+            evidence = uploaded.json()["evidence"][0]
+            evidence_id = evidence["evidenceId"]
+            stored_evidence = self.db.evidences.find_one({"evidenceId": evidence_id})
+            self.assertEqual(stored_evidence["uploadedById"], USER_A)
             self.assertEqual(a.get(f"{ROOT}/evidence/{evidence_id}/file").content, b"private evidence")
             self.assertEqual(a.get(f"{ROOT}/download-pdf/{diary_id}").content[:4], b"%PDF")
             calls = self.upload.call_count
@@ -299,9 +300,9 @@ class TestCaseDiaryAuth(IsolatedDiaryTest):
                 ("GET", f"/case/{case_id}/complete-diary/pdf", {}),
                 ("GET", f"/case/{case_id}/evidence", {}),
                 ("GET", f"/evidence/{evidence_id}", {}),
-                ("GET", f"/evidence/{evidence['id']}", {}),
+                ("GET", f"/evidence/{evidence['_id']}", {}),
                 ("GET", f"/evidence/{evidence_id}/file", {}),
-                ("GET", "/evidence/by-url", {"params": {"url": evidence["url"]}}),
+                ("GET", "/evidence/by-url", {"params": {"url": stored_evidence["fileUrl"]}}),
                 ("POST", f"/case/{case_id}/progress", {"json": {"progress": "Denied"}}),
                 ("POST", f"/diary/{diary_id}/progress", {"json": {"progress": "Denied"}}),
                 ("PUT", f"/progress/{entry_id}", {"json": {"updated_by": USER_A, "description": "Denied"}}),

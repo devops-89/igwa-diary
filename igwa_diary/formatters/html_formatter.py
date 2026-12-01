@@ -71,7 +71,27 @@ jinja_env.filters["image_source"] = _image_source
 
 
 def _render(diaries: List[CaseDiary]) -> str:
-    return jinja_env.get_template(TEMPLATE_NAME).render(diaries=diaries, font_css=_font_css())
+    return jinja_env.get_template(TEMPLATE_NAME).render(
+        diaries=[_with_signature_image(diary) for diary in diaries], font_css=_font_css(),
+    )
+
+
+def _with_signature_image(diary: CaseDiary) -> CaseDiary:
+    signature = diary.locking_signature
+    if not isinstance(signature, dict) or signature.get("base64") or signature.get("signatureUrl"):
+        return diary
+    value = signature.get("signatureData")
+    if not isinstance(value, str) or not value.strip():
+        return diary
+    prefix = "data:image/png;base64,"
+    encoded = "".join(value.strip().removeprefix(prefix).split())
+    try:
+        data = base64.b64decode(encoded, validate=True)
+        with Image.open(io.BytesIO(data), formats=["PNG"]) as image:
+            image.verify()
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+        return diary
+    return diary.model_copy(update={"locking_signature": {**signature, "base64": prefix + encoded}})
 
 
 def format_diary_to_html(diary: CaseDiary) -> str:

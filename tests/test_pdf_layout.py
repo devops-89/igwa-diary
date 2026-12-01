@@ -4,6 +4,7 @@ Form 120A layout and publication checks on real rendered PDFs.
 They need a Chromium-based browser, run offline and use synthetic content only.
 """
 
+import base64
 import io
 import re
 from datetime import datetime, timedelta, timezone
@@ -14,7 +15,7 @@ import pymupdf
 from bson import ObjectId
 from PIL import Image
 
-from diary_test_support import IsolatedDiaryTest
+from diary_test_support import IsolatedDiaryTest, USER_A
 from igwa_diary.formatters import pdf_formatter
 from igwa_diary.formatters.pdf_formatter import PdfRenderError, format_complete_case_diary_to_pdf
 from igwa_diary.models import CaseDiary, CaseDiaryEntry
@@ -151,10 +152,10 @@ class FormLayoutTests(IsolatedDiaryTest):
 
 
 class PublicationTests(IsolatedDiaryTest):
-    def create(self, client):
+    def create(self, client, fir_number="FIR/0286/2026"):
         today = datetime.now(timezone(timedelta(hours=5, minutes=30))).strftime("%d/%m/%y")
         return client.post(ROOT + "/process-fir-payload", json={
-            "firNumber": "FIR/0286/2026", "fIRDate": today, "policeStation": "कसबा", "district": "पूर्णियाँ",
+            "firNumber": fir_number, "fIRDate": today, "policeStation": "कसबा", "district": "पूर्णियाँ",
             "complaintName": "परीक्षण", "legalSection": "BNS 303",
         })
 
@@ -232,12 +233,77 @@ class PublicationTests(IsolatedDiaryTest):
     def test_lock_without_officer_keeps_the_case_officer(self):
         with self.client() as client:
             case = self.create(client).json()
-            client.post(f"{ROOT}/diary/{case['diary_id']}/lock", json={})
+            self.assertEqual(client.post(f"{ROOT}/diary/{case['diary_id']}/lock").status_code, 200)
             text = "".join(p.get_text() for p in pymupdf.open(
                 stream=client.get(f"{ROOT}/download-pdf/{case['diary_id']}").content, filetype="pdf"))
             stored = self.db.case_diaries.find_one({"_id": ObjectId(case["diary_id"])})
             self.assertEqual(stored["lockingSignature"]["officerName"], "अनुसंधानकर्ता")
             self.assertNotIn("(अनुसंधानकर्ता)", text)
+
+    def test_lock_uses_officer_profile_and_actual_ist_date_in_pdf(self):
+        with self.client() as client:
+            case = self.create(client).json()
+            diary_id = case["diary_id"]
+            self.db.users.insert_one({
+                "_id": ObjectId(USER_A),
+                "firstName": {"hi": "सुनील", "org": "Original", "en": "English"},
+                "lastName": {"hi": " ", "org": "कुमार", "en": "Kumar"},
+            })
+            self.db.case_diaries.update_one({"_id": ObjectId(diary_id)}, {"$set": {"diaryDate": "01/01/20"}})
+            locked = client.post(f"{ROOT}/diary/{diary_id}/lock", json={"signature_data": "test-signature"})
+            self.assertEqual(locked.status_code, 200, locked.text)
+            body = locked.json()
+            self.assertEqual(body["locking_signature"]["officerId"], USER_A)
+            self.assertEqual(body["locking_signature"]["officerName"], "सुनील कुमार")
+            self.assertEqual(body["locking_signature"]["signatureData"], "test-signature")
+            self.assertEqual(body["pdf_status"], "current")
+            locked_at = datetime.fromisoformat(body["locked_at"]).replace(tzinfo=timezone.utc)
+            date = locked_at.astimezone(timezone(timedelta(hours=5, minutes=30))).strftime("%d/%m/%y")
+            pdf = client.get(f"{ROOT}/download-pdf/{diary_id}")
+            self.assertEqual(pdf.status_code, 200)
+            with pymupdf.open(stream=pdf.content, filetype="pdf") as document:
+                text = "\n".join(" ".join(line.split()) for line in document[-1].get_text().splitlines())
+            self.assertIn(f"समर्पित\nसुनील कुमार\n{date}\nपु० अ० नि०\nकसबा", text)
+            schema = client.get("/openapi.json").json()
+            self.assertEqual(set(schema["components"]["schemas"]["LockDiaryRequest"]["properties"]), {"signature_data"})
+
+    def test_lock_renders_png_signature_and_omits_empty_signature_space(self):
+        encoded = base64.b64encode(png(111, 37)).decode()
+        with self.client() as client:
+            self.db.users.insert_one({"_id": ObjectId(USER_A), "firstName": {"hi": "सुनील"},
+                                      "lastName": {"hi": "कुमार"}})
+            gaps = []
+            for index, value in enumerate((encoded, "data:image/png;base64," + encoded, None), 1):
+                with self.subTest(format=index):
+                    case = self.create(client, f"FIR/SIG{index}/2026").json()
+                    diary_id = case["diary_id"]
+                    request = {"json": {"signature_data": value}} if value else {}
+                    locked = client.post(f"{ROOT}/diary/{diary_id}/lock", **request)
+                    self.assertEqual(locked.status_code, 200, locked.text)
+                    body = locked.json()
+                    self.assertEqual(body["pdf_status"], "current")
+                    self.assertEqual(body["locking_signature"]["signatureData"], value or "")
+                    self.assertNotIn("base64", body["locking_signature"])
+                    downloaded = client.get(f"{ROOT}/download-pdf/{diary_id}")
+                    self.assertEqual(downloaded.content, self.blobs[body["diary_pdf_url"]])
+                    with pymupdf.open(stream=downloaded.content, filetype="pdf") as pdf:
+                        page = pdf[-1]
+                        heading = page.search_for("समर्पित")[-1]
+                        name = page.search_for("सुनील कुमार")[-1]
+                        images = page.get_image_info()
+                        gaps.append(name.y0 - heading.y1)
+                        if value:
+                            self.assertEqual(len(images), 1)
+                            image = images[0]
+                            self.assertEqual((image["width"], image["height"]), (111, 37))
+                            left, top, right, bottom = image["bbox"]
+                            self.assertGreater(left, DIVIDER)
+                            self.assertLess(right, RIGHT)
+                            self.assertLessEqual(heading.y1, top)
+                            self.assertLessEqual(bottom, name.y0)
+                        else:
+                            self.assertFalse(images)
+            self.assertLess(gaps[2], min(gaps[:2]))
 
 
 if __name__ == "__main__":

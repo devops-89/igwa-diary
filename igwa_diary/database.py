@@ -447,6 +447,7 @@ def create_case_diary_once(
     pdf_path: Optional[str] = None,
     *,
     user_id: Optional[str] = None,
+    summary: Optional[str] = None,
 ) -> Tuple[Optional[str], Optional[Dict[str, Any]], bool]:
     """
     Saves the case and its first diary, unless the FIR's case already has a diary: then
@@ -474,6 +475,7 @@ def create_case_diary_once(
                 save_case_diary_to_mongodb(
                     case_id=case_id, diary_no=1, diary=diary,
                     download_url=None, pdf_path=pdf_path, diary_id=diary_id, user_id=user_id,
+                    summary=summary,
                 )
             except Exception as e:
                 logger.warning(f"MongoDB diary save error: {e}")
@@ -542,7 +544,9 @@ def save_case_diary_to_mongodb(
     download_url: Optional[str],
     pdf_path: Optional[str] = None,
     user_id: Optional[str] = None,
-    diary_id: Optional[str] = None
+    diary_id: Optional[str] = None,
+    *,
+    summary: Optional[str] = None,
 ) -> Tuple[str, Dict[str, Any], List[Dict[str, Any]]]:
     """
     Inserts a case diary and its individual paragraphs strictly conforming to:
@@ -594,6 +598,7 @@ def save_case_diary_to_mongodb(
         "case": case_oid,  # Mongoose ref: 'Case'
         "diaryNo": int(diary_no),
         "diaryDate": diary_date_str,
+        "summary": summary,
         "supplementLabel": diary.supplement_label or "",
         "specialReport": diary.special_case_no or "",
         "openingStatement": opening,
@@ -1284,11 +1289,8 @@ def update_progress_entry_in_mongodb(
 @_serialized_per_case(_case_id_of_diary)
 def lock_diary_in_mongodb(
     diary_id: str,
-    locked_by: Optional[str] = None,
-    officer_name: Optional[str] = None,
-    officer_rank: Optional[str] = None,
+    locked_by: str,
     signature_data: Optional[str] = None,
-    remarks: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Explicitly locks a Case Diary. Preserves original content, records timestamp,
@@ -1305,16 +1307,26 @@ def lock_diary_in_mongodb(
     if diary_doc.get("isLocked", False):
         raise ValueError("Case diary is already LOCKED.")
 
+    locker_id = locked_by
+    officer = db["users"].find_one(
+        {"_id": {"$in": [ObjectId(locker_id), locker_id]}}, {"firstName": 1, "lastName": 1},
+    ) or {}
+    name_parts = []
+    for field in ("firstName", "lastName"):
+        value = officer.get(field)
+        variants = (value.get(lang) for lang in ("hi", "org", "en")) if isinstance(value, dict) else (value,)
+        name = next((part.strip() for part in variants if isinstance(part, str) and part.strip()), "")
+        if name:
+            name_parts.append(name)
     now = datetime.datetime.utcnow()
-    locker_id = locked_by or DEFAULT_USER_ID
 
     sig_obj = {
         "officerId": locker_id,
-        "officerName": officer_name or LOCK_DEFAULT_OFFICER_NAME,
-        "officerRank": officer_rank or LOCK_DEFAULT_OFFICER_RANK,
+        "officerName": " ".join(name_parts) or LOCK_DEFAULT_OFFICER_NAME,
+        "officerRank": LOCK_DEFAULT_OFFICER_RANK,
         "signatureData": signature_data or "",
         "signedAt": now,
-        "remarks": remarks or "",
+        "remarks": "",
     }
     audit_entry = {
         "action": "DIARY_LOCKED",
@@ -1694,20 +1706,10 @@ def save_evidence_batch(records: List[Dict[str, Any]], diary: Dict[str, Any]) ->
         session.with_transaction(commit, write_concern=pymongo.write_concern.WriteConcern("majority"))
 
 
-def list_evidence_for_case(
-    case_id: str,
-    diary_id: Optional[str] = None,
-    category: Optional[str] = None
-) -> List[Dict[str, Any]]:
-    """Lists all evidence items for a case (optionally filtered by diary_id or category)."""
-    db = get_db()
-    query: Dict[str, Any] = {"caseId": str(case_id), "deletedAt": None}
-    if diary_id:
-        query["diaryId"] = str(diary_id)
-    if category:
-        category_pattern = re.compile(rf"^{re.escape(str(category))}$", re.IGNORECASE)
-        query["$or"] = [{"evidenceCategory": category_pattern}, {"category": category_pattern}]
-    return list(db["evidences"].find(query).sort("uploadedAt", 1))
+def list_evidence_for_case(case_id: str) -> List[Dict[str, Any]]:
+    """List non-deleted case evidence across all diaries."""
+    query = {"caseId": str(case_id), "deletedAt": None}
+    return list(get_db()["evidences"].find(query).sort([("evidenceNo", 1), ("_id", 1)]))
 
 
 def get_evidence_by_id(evidence_identifier: str, *, case_id: Optional[str] = None,
@@ -1814,7 +1816,9 @@ def _legacy_photo_source(case_id: str, url: str) -> str:
 def build_case_diary_model_from_db(
     case_doc: Dict[str, Any],
     diary_doc: Dict[str, Any],
-    entries_docs: List[Dict[str, Any]]
+    entries_docs: List[Dict[str, Any]],
+    *,
+    include_evidence_preview: bool = True,
 ) -> CaseDiary:
     """
     Reconstructs a CaseDiary Pydantic model directly from persisted MongoDB documents,
@@ -1854,11 +1858,12 @@ def build_case_diary_model_from_db(
                        "uploadTime": uploaded_at.strftime("%H:%M") if uploaded_at else e.get("activityTime")}
                 if item_type == EvidenceCategory.PHOTOGRAPH:
                     ref["photoStatement"] = EVIDENCE_STATEMENTS[EvidenceCategory.PHOTOGRAPH]
-                    evidence = get_evidence_by_id((e.get("evidenceIds") or [""])[0], case_id=str(case_doc["_id"]))
-                    if not evidence or not evidence.get("localPath"):
-                        raise ValueError("Stored evidence preview is missing.")
-                    with open(evidence["localPath"] + ".preview.png", "rb") as preview:
-                        ref["preview"] = "data:image/png;base64," + base64.b64encode(preview.read()).decode("ascii")
+                    if include_evidence_preview:
+                        evidence = get_evidence_by_id((e.get("evidenceIds") or [""])[0], case_id=str(case_doc["_id"]))
+                        if not evidence or not evidence.get("localPath"):
+                            raise ValueError("Stored evidence preview is missing.")
+                        with open(evidence["localPath"] + ".preview.png", "rb") as preview:
+                            ref["preview"] = "data:image/png;base64," + base64.b64encode(preview.read()).decode("ascii")
                 refs.append(ref)
             elif item_type == EvidenceCategory.PHOTOGRAPH or (
                 url and any(url.lower().endswith(ext) for ext in [".png", ".jpg", ".jpeg", ".webp", ".gif"])
@@ -1887,7 +1892,14 @@ def build_case_diary_model_from_db(
             updated_at=updated_iso,
         ))
 
-    locked_iso = diary_doc.get("lockedAt").isoformat() if isinstance(diary_doc.get("lockedAt"), datetime.datetime) else None
+    locked_at = diary_doc.get("lockedAt")
+    locked_iso = locked_at.isoformat() if isinstance(locked_at, datetime.datetime) else None
+    submission_date = diary_date
+    if diary_doc.get("isLocked") and locked_iso:
+        if locked_at.tzinfo is None:
+            locked_at = locked_at.replace(tzinfo=datetime.timezone.utc)
+        ist = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
+        submission_date = locked_at.astimezone(ist).strftime("%d/%m/%y")
     sig = diary_doc.get("lockingSignature")
     if isinstance(sig, dict) and isinstance(sig.get("signedAt"), datetime.datetime):
         sig = {**sig, "signedAt": sig["signedAt"].isoformat()}
@@ -1916,7 +1928,7 @@ def build_case_diary_model_from_db(
         vs_name=meta.vs_name if meta else "बिहार सरकार",
         investigating_officer_name=signed_name or (meta.investigating_officer_name if meta else ""),
         investigating_officer_rank=signed_rank or (meta.investigating_officer_rank if meta else LOCK_DEFAULT_OFFICER_RANK),
-        submission_date=diary_date,
+        submission_date=submission_date,
         diary_date=diary_date,
         is_locked=bool(diary_doc.get("isLocked", False)),
         locked_at=locked_iso,

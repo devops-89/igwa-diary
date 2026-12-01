@@ -1,5 +1,4 @@
 """Verify the Node.js access token from a cookie or Bearer header."""
-
 import hmac
 import logging
 import os
@@ -11,7 +10,6 @@ import jwt
 from bson import ObjectId
 from fastapi import Depends, HTTPException, Request
 from fastapi.routing import APIRoute
-
 
 logger = logging.getLogger(__name__)
 _BEARER_HEADER = re.compile(r"Bearer +([A-Za-z0-9._~+/-]+=*)", re.IGNORECASE | re.ASCII)

@@ -1,0 +1,120 @@
+"""Contract and access checks for the paginated Case List API."""
+
+import datetime
+import time
+
+from bson import ObjectId
+from fastapi.testclient import TestClient
+
+from diary_test_support import IsolatedDiaryTest, USER_A, USER_B, token
+from igwa_diary import api
+
+
+ROOT = "/python/api"
+CASES = ROOT + "/cases"
+CASE_FIELDS = {
+    "id", "status", "title", "firNumber", "firDate", "firDocument", "policeStation", "district",
+    "firRegisteredBy", "accusedPersons", "legalSections", "incidentDate", "incidentLocation",
+    "assignedToId", "assignedAt", "assignedById", "casePreview", "summary", "casePdfUrl",
+    "deletedAt", "createdAt", "updatedAt",
+}
+
+
+class CaseListTests(IsolatedDiaryTest):
+    def test_bearer_cookie_priority_and_invalid_tokens(self):
+        mine = self.db.cases.insert_one({"createdById": USER_A}).inserted_id
+        theirs = self.db.cases.insert_one({"createdById": ObjectId(USER_B)}).inserted_id
+        with TestClient(api.app) as client:
+            for headers, status, case_id in (
+                ({}, 401, None),
+                ({"Authorization": "Bearer invalid"}, 401, None),
+                ({"Authorization": f"Bearer {token(exp=int(time.time()) - 10)}"}, 401, None),
+                ({"Cookie": "accessToken=invalid"}, 401, None),
+                ({"Cookie": f"accessToken={token(USER_A)}"}, 200, mine),
+                ({"Authorization": f"Bearer {token(USER_A)}"}, 200, mine),
+                ({"Cookie": f"accessToken={token(USER_A)}",
+                  "Authorization": f"Bearer {token(USER_B)}"}, 200, theirs),
+            ):
+                with self.subTest(status=status, case_id=case_id):
+                    response = client.get(CASES, headers=headers)
+                    self.assertEqual(response.status_code, status, response.text)
+                    if status == 200:
+                        self.assertEqual([item["id"] for item in response.json()["data"]], [str(case_id)])
+
+    def test_case_filtering_pagination_and_stable_sort(self):
+        now = datetime.datetime(2026, 12, 1, 8)
+        mine = self.db.cases.insert_one({"createdById": USER_A, "createdAt": now}).inserted_id
+        assigned = self.db.cases.insert_one({"assignedToId": ObjectId(USER_A), "createdAt": now}).inserted_id
+        older = self.db.cases.insert_one({"createdById": ObjectId(USER_A),
+                                         "createdAt": now - datetime.timedelta(days=1)}).inserted_id
+        self.db.cases.insert_many([
+            {"createdById": USER_B, "assignedToId": USER_A, "createdAt": now},
+            {"createdById": USER_A, "deletedAt": now, "createdAt": now},
+        ])
+        with self.client() as client:
+            first = client.get(CASES, params={"page": 1, "limit": 2}).json()
+            second = client.get(CASES, params={"page": 2, "limit": 2}).json()
+            self.assertEqual(first["meta"], {"total": 3, "page": 1, "limit": 2, "totalPages": 2})
+            self.assertEqual(second["meta"], {**first["meta"], "page": 2})
+            self.assertEqual([item["id"] for item in first["data"] + second["data"]],
+                             [str(assigned), str(mine), str(older)])
+            self.assertEqual(client.get(CASES, params={"page": 3, "limit": 2}).json()["data"], [])
+            for params in ({"page": 0}, {"limit": 101}, {"limit": -1}, {"page": "1.5"}):
+                self.assertEqual(client.get(CASES, params=params).status_code, 422)
+        with self.client("333333333333333333333333") as client:
+            self.assertEqual(client.get(CASES).json(), {
+                "success": True, "statusCode": 200, "data": [],
+                "meta": {"total": 0, "page": 1, "limit": 10, "totalPages": 0},
+            })
+        self.upload.assert_not_called()
+
+    def test_summary_and_flutter_field_contract(self):
+        summary = "  स्थल निरीक्षण — CCTV saved.\nपुनः जांच।  "
+        with self.client() as client:
+            created = client.post(ROOT + "/process-fir-payload", json={
+                "firNumber": "FIR/0286/2026", "policeStation": "कसबा", "district": "पूर्णियाँ",
+                "fIRDate": "01/12/26", "complaintName": "परीक्षण", "summary": summary,
+            })
+            self.assertEqual(created.status_code, 200, created.text)
+            saved = created.json()
+            case_id = saved["case_id"]
+            self.db.case_diaries.insert_one({
+                "caseId": case_id, "diaryNo": 2, "summary": "Later diary",
+            })
+            legacy = self.db.cases.insert_one({
+                "createdById": USER_A, "title": {"hi": "", "org": "Original title", "en": "English"},
+                "fIRDate": "31/10/25", "legalSection": "BNS 303", "incidentDate": "31/02/25",
+                "assignedTo": ObjectId(USER_A), "accusedPersons": {"en": ["Alice", 1, "Bob"]},
+                "casePreview": {"en": "Existing preview"}, "assignedAt": "2025-10-31T12:30:00+05:30",
+                "rawFirMetadata": {"irrelevant": True},
+            }).inserted_id
+            self.db.case_diaries.insert_one({"case": legacy, "diaryNo": "01", "summary": ""})
+            before = self.upload.call_count
+            response = client.get(CASES)
+            self.assertEqual(response.status_code, 200, response.text)
+            items = {item["id"]: item for item in response.json()["data"]}
+            self.assertEqual(set(items[case_id]), CASE_FIELDS)
+            self.assertEqual(set(items[str(legacy)]), CASE_FIELDS)
+            self.assertEqual(items[case_id]["summary"], summary)
+            self.assertEqual(items[case_id]["casePdfUrl"], saved["pdf_download_url"])
+            self.assertEqual(items[case_id]["policeStation"], "कसबा")
+            old = items[str(legacy)]
+            self.assertEqual(old["summary"], "")
+            self.assertEqual(old["title"], "Original title")
+            self.assertEqual(old["firDate"], "2025-10-31T00:00:00Z")
+            self.assertEqual(old["assignedAt"], "2025-10-31T07:00:00Z")
+            self.assertEqual(old["legalSections"], ["BNS 303"])
+            self.assertEqual(old["accusedPersons"], ["Alice", "Bob"])
+            self.assertEqual(old["assignedToId"], USER_A)
+            self.assertEqual(old["casePreview"], "Existing preview")
+            self.assertIsNone(old["incidentDate"])
+            self.assertIsNone(old["firDocument"])
+            self.assertIsNone(old["casePdfUrl"])
+            self.assertEqual(self.upload.call_count, before)
+            spec = client.get("/openapi.json").json()
+            operation = spec["paths"][CASES]["get"]
+            self.assertNotIn("requestBody", operation)
+            self.assertEqual(len(operation["security"]), 2)
+            examples = operation["responses"]["200"]["content"]["application/json"]["examples"]
+            self.assertEqual(set(examples), {"success", "empty"})
+            self.assertEqual(set(spec["components"]["schemas"]["CaseListItem"]["required"]), CASE_FIELDS)

@@ -63,6 +63,60 @@ RAW_OCR_SARAN_813 = """
 
 class TestDynamicCaseDiary(IsolatedDiaryTest):
 
+    def test_fir_summary_is_stored_verbatim_and_returned_with_diary_details(self):
+        from bson import ObjectId
+
+        root = "/python/api"
+        payload = {
+            "policeStation": "कसबा", "district": "पूर्णियाँ", "fIRDate": "01/12/26",
+            "complaintName": "परीक्षण",
+        }
+        scenarios = [
+            ("plain", {"summary": "Initial scene inspection."}),
+            ("omitted", {}),
+            ("empty", {"summary": ""}),
+            ("mixed", {"summary": "  स्थल निरीक्षण — CCTV saved.\nपुनः जांच।  "}),
+        ]
+        with self.client() as client:
+            for label, fields in scenarios:
+                with self.subTest(summary=label):
+                    request = {**payload, **fields, "firNumber": f"SUMMARY-{label}/26"}
+                    response = client.post(root + "/process-fir-payload", json=request)
+                    self.assertEqual(response.status_code, 200, response.text)
+                    case = response.json()
+                    case_id, diary_id = case["case_id"], case["diary_id"]
+                    expected = fields.get("summary")
+                    self.assertTrue(case["db_saved"])
+                    self.assertEqual(case["case_diary"]["summary"], expected)
+                    self.assertTrue(case["case_diary"]["entries"])
+                    stored = self.db.case_diaries.find_one({"_id": ObjectId(diary_id)})
+                    self.assertEqual(stored["caseId"], case_id)
+                    self.assertEqual(stored["summary"], expected)
+                    case_doc = self.db.cases.find_one({"_id": ObjectId(case_id)})
+                    self.assertNotIn("summary", case_doc)
+                    self.assertNotIn("summary", case_doc["rawFirMetadata"])
+                    if label == "omitted":
+                        self.db.case_diaries.update_one({"_id": stored["_id"]}, {"$unset": {"summary": ""}})
+                    for path, collection in (
+                        (f"/diary/{diary_id}", None),
+                        (f"/case/{case_id}/diaries", "diaries"),
+                        (f"/case/{case_id}/complete-diary", "diaries"),
+                    ):
+                        reply = client.get(root + path)
+                        self.assertEqual(reply.status_code, 200, reply.text)
+                        diary = reply.json() if collection is None else reply.json()[collection][0]
+                        self.assertEqual(diary["summary"], expected)
+                    if label == "mixed":
+                        repeated = client.post(root + "/process-fir-payload",
+                                               json={**request, "summary": "Replacement"})
+                        self.assertTrue(repeated.json()["diary_reused"])
+                        self.assertEqual(repeated.json()["diary_id"], diary_id)
+                        self.assertEqual(repeated.json()["case_diary"]["summary"], expected)
+                        self.assertEqual(self.db.case_diaries.find_one({"_id": stored["_id"]})["summary"], expected)
+            schema = client.get("/openapi.json").json()["components"]["schemas"]["FIRPayload"]
+            self.assertIn("summary", schema["properties"])
+            self.assertNotIn("summary", schema["required"])
+
     def test_bns_mappings(self):
         """Verify statutory section mapping between legacy and modern criminal laws."""
         self.assertEqual(map_ipc_section("379")["bns"], "303(2)")
@@ -279,7 +333,7 @@ class TestDynamicCaseDiary(IsolatedDiaryTest):
                 files={"files": ("scene.png", image.getvalue(), "image/png")},
             )
             self.assertEqual(evd_img.status_code, 200)
-            evd_img_id = evd_img.json()["evidence_id"]
+            evd_img_id = evd_img.json()["evidence"][0]["evidenceId"]
             self.assertEqual(evd_img_id, "TEST-118/21-EVE-01")
 
             evd_pdf = client.post(
@@ -288,14 +342,14 @@ class TestDynamicCaseDiary(IsolatedDiaryTest):
                 files={"files": ("report.pdf", client.get(f"/python/api/download-pdf/{diary1_id}").content, "application/pdf")},
             )
             self.assertEqual(evd_pdf.status_code, 200)
-            self.assertEqual(evd_pdf.json()["evidence_id"], "TEST-118/21-EVE-02")
+            self.assertEqual(evd_pdf.json()["evidence"][0]["evidenceId"], "TEST-118/21-EVE-02")
 
             # Verify Evidence List, Get by ID, Get by URL
             evd_list = client.get(f"/python/api/case/{case_id}/evidence")
             self.assertEqual(evd_list.status_code, 200)
             self.assertEqual(evd_list.json()["count"], 2)
             self.assertEqual(client.get(f"/python/api/evidence/{evd_img_id}").status_code, 200)
-            self.assertEqual(client.get("/python/api/evidence/by-url", params={"url": evd_img.json()["url"]}).status_code, 200)
+            self.assertEqual(client.get("/python/api/evidence/by-url", params={"url": get_db()["evidences"].find_one({"caseId": case_id, "evidenceId": evd_img_id})["fileUrl"]}).status_code, 200)
 
             self.assertEqual(client.post(f"/python/api/diary/{diary1_id}/lock", json={}).status_code, 200)
 

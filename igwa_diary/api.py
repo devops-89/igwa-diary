@@ -14,9 +14,10 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.security import APIKeyCookie, HTTPBearer
-from pydantic import BaseModel, Field, WithJsonSchema
+from pydantic import BaseModel, ConfigDict, Field, WithJsonSchema
 from typing import Annotated, List, Optional, Any
 import os
+import re
 import base64
 import hashlib
 import json
@@ -41,15 +42,16 @@ from igwa_diary.evidence import (
     EvidenceCategory, MAX_BATCH_SIZE, MAX_DESCRIPTION_LENGTH, MAX_FILES, validate_evidence_file,
 )
 from igwa_diary.auth import AuthenticatedRoute, AuthenticatedUser, trusted_origins
+from igwa_diary.case_list import list_user_cases
 from igwa_diary.models import (
-    FIRMetadata, ApiResponse, CaseDiaryResponse, DiaryEntryResponse,
+    FIRMetadata, ApiResponse, CaseDiary, CaseDiaryEntry, CaseDiaryResponse, CaseListResponse, DiaryEntryResponse,
     AddProgressRequest, UpdateProgressRequest, LockDiaryRequest, ChatMessageRequest,
     parse_fir_metadata_from_dict,
     ParaphraseRequest, ParaphraseData, ParaphraseResponse
 )
 from igwa_diary import get_diary_markdown, get_diary_html, get_diary_pdf
 from igwa_diary.generator import CaseDiaryGenerator
-from igwa_diary.storage import upload_pdf_to_blob
+from igwa_diary.storage import upload_pdf_to_blob, upload_evidence_blob, sign_evidence_blob_url, delete_evidence_blob
 from igwa_diary.formatters.pdf_formatter import PdfRenderError
 from igwa_diary.publisher import (
     final_diary_pdf, render_case_pdf,
@@ -95,10 +97,7 @@ logger = logging.getLogger("igwa_diary.api")
 # ==============================================================================
 
 class FIRPayload(BaseModel):
-    """
-    Exact 13-field OCR metadata payload sent by the Flutter/App team
-    after FIR document scanning and OCR processing.
-    """
+    """FIR OCR metadata and the optional frontend diary summary."""
     firNumber:       str            = Field(...,  alias="firNumber",        description="FIR Registration Number (e.g. 675/25)")
     policeStation:   str            = Field(...,  alias="policeStation",     description="थाना नाम (e.g. नगर, कंकड़बाग)")
     district:         str            = Field(...,  alias="district",           description="जिला (e.g. सारण, पटना)")
@@ -113,6 +112,7 @@ class FIRPayload(BaseModel):
     firDocument:     Optional[str]  = Field(None, alias="firDocument",       description="FIR PDF दस्तावेज़ (file.pdf / URL / base64)")
     application:     Optional[str]  = Field(None, alias="application",       description="वादी का मूल आवेदन / प्रार्थना पत्र (Full Application Text)")
     title:           Optional[str]  = Field(None, alias="title",              description="केस शीर्षक / Case title")
+    summary:         Optional[str]  = Field(None, description="Frontend-provided diary summary, stored as received")
 
     model_config = {"populate_by_name": True}
 
@@ -283,6 +283,8 @@ def health():
 # ==============================================================================
 
 router = APIRouter(route_class=AuthenticatedRoute)
+evidence_listing_router = APIRouter(route_class=AuthenticatedRoute)
+case_listing_router = APIRouter(route_class=AuthenticatedRoute)
 
 
 def _require_case(case_id: str, authenticated_user: str) -> Dict[str, Any]:
@@ -315,10 +317,11 @@ def _require_entry(entry_id: str, authenticated_user: str, *, case_id: Optional[
         raise HTTPException(404, "Progress entry not found.")
 
 
-def _diary_response(diary) -> CaseDiaryResponse:
+def _diary_response(diary, summary: Optional[str] = None) -> CaseDiaryResponse:
     """The clean diary object returned to the app (only what Flutter needs)."""
     return CaseDiaryResponse(
         diary_number=diary.diary_number,
+        summary=summary,
         entries=[
             DiaryEntryResponse(
                 para_number=e.para_number,
@@ -352,7 +355,7 @@ def _existing_diary_response(case_id: str, diary_doc: Dict[str, Any]) -> ApiResp
         diary_id=diary_id,
         db_saved=True,
         diary_reused=True,
-        case_diary=_diary_response(diary),
+        case_diary=_diary_response(diary, diary_doc.get("summary")),
         markdown=get_diary_markdown(diary, include_checklist=True),
         pdf_base64=base64.b64encode(pdf_bytes).decode("ascii") if pdf_bytes else None,
         **_publish_pdfs(case_id, diary_id),
@@ -381,7 +384,7 @@ async def process_fir_payload(payload: FIRPayload, authenticated_user: Authentic
     """
     try:
         # Convert the typed Pydantic model → dict (using field aliases as keys)
-        raw = payload.model_dump(by_alias=True)
+        raw = payload.model_dump(by_alias=True, exclude={"summary"})
 
         # Parse into FIRMetadata (the internal rich model used by the generator)
         meta = parse_fir_metadata_from_dict(raw)
@@ -410,7 +413,7 @@ async def process_fir_payload(payload: FIRPayload, authenticated_user: Authentic
         diary_id = str(ObjectId())
         case_id, existing_diary, db_saved = await asyncio.to_thread(
             create_case_diary_once, case_data, diary, diary_id, _pdf_cache_path(diary_id),
-            user_id=authenticated_user,
+            user_id=authenticated_user, summary=payload.summary,
         )
 
         if existing_diary:
@@ -465,7 +468,7 @@ async def process_fir_payload(payload: FIRPayload, authenticated_user: Authentic
             case_id=case_id,
             diary_id=diary_id,
             db_saved=db_saved,
-            case_diary=_diary_response(diary),
+            case_diary=_diary_response(diary, payload.summary if db_saved else None),
             markdown=md_output,
             pdf_base64=base64.b64encode(pdf_bytes).decode("ascii") if pdf_bytes else None,
             **pdf,
@@ -560,6 +563,46 @@ def _pdf_response(pdf_bytes: bytes, filename: str) -> Response:
 # Lookup Endpoints (Flutter / NestJS read-side)
 # ==============================================================================
 
+@case_listing_router.get(
+    "/cases",
+    response_model=CaseListResponse,
+    summary="List cases visible to the authenticated user",
+    openapi_extra={"security": [{"EvidenceBearer": []}, {"EvidenceCookie": []}]},
+    responses={
+        401: {"description": "Missing, invalid or expired access token"},
+        200: {"content": {"application/json": {"examples": {
+            "success": {"value": {
+                "success": True, "statusCode": 200,
+                "data": [{
+                    "id": "6b0c20daa2d7ce4569c928bc", "status": "ASSIGNED",
+                    "title": "Case 0286/2026", "firNumber": "0286/2026",
+                    "firDate": "2026-12-01T00:00:00Z", "firDocument": None,
+                    "policeStation": "कसबा", "district": "पूर्णियाँ", "firRegisteredBy": "परीक्षण",
+                    "accusedPersons": ["अज्ञात"], "legalSections": ["BNS 303"],
+                    "incidentDate": "2026-12-01T00:00:00Z", "incidentLocation": None,
+                    "assignedToId": "111111111111111111111111", "assignedAt": "2026-12-01T08:00:00Z",
+                    "assignedById": "111111111111111111111111", "casePreview": None,
+                    "summary": "Initial scene inspection.", "casePdfUrl": None, "deletedAt": None,
+                    "createdAt": "2026-12-01T08:00:00Z", "updatedAt": "2026-12-01T08:00:00Z",
+                }],
+                "meta": {"total": 1, "page": 1, "limit": 10, "totalPages": 1},
+            }},
+            "empty": {"value": {
+                "success": True, "statusCode": 200, "data": [],
+                "meta": {"total": 0, "page": 1, "limit": 10, "totalPages": 0},
+            }},
+        }}}},
+    },
+)
+def get_case_list(
+    authenticated_user: AuthenticatedUser,
+    page: int = Query(1, ge=1, description="One-based page number"),
+    limit: int = Query(10, ge=1, le=100, description="Maximum number of cases per page"),
+) -> CaseListResponse:
+    """List active cases newest first using Bearer authentication or an accessToken cookie."""
+    return list_user_cases(authenticated_user, page, limit)
+
+
 @router.get(
     "/case/{case_id}/diaries",
     summary="List all Diaries for a Case"
@@ -583,6 +626,7 @@ def list_case_diaries(case_id: str, authenticated_user: AuthenticatedUser):
                 "diary_no": d.get("diaryNo"),
                 "diary_number": str(d.get("diaryNo", 1)).zfill(2),
                 "diary_date": d.get("diaryDate"),
+                "summary": d.get("summary"),
                 "status": "LOCKED" if d.get("isLocked", False) else d.get("status", "OPEN"),
                 "is_locked": d.get("isLocked", False),
                 "locked_at": d.get("lockedAt").isoformat() if isinstance(d.get("lockedAt"), datetime.datetime) else d.get("lockedAt"),
@@ -641,6 +685,7 @@ def get_diary_details(diary_id: str, authenticated_user: AuthenticatedUser):
         "diary_no": diary_doc.get("diaryNo"),
         "diary_number": str(diary_doc.get("diaryNo", 1)).zfill(2),
         "diary_date": diary_doc.get("diaryDate"),
+        "summary": diary_doc.get("summary"),
         "status": "LOCKED" if diary_doc.get("isLocked", False) else diary_doc.get("status", "OPEN"),
         "is_locked": diary_doc.get("isLocked", False),
         "locked_at": diary_doc.get("lockedAt").isoformat() if isinstance(diary_doc.get("lockedAt"), datetime.datetime) else diary_doc.get("lockedAt"),
@@ -659,9 +704,46 @@ def get_diary_details(diary_id: str, authenticated_user: AuthenticatedUser):
 # Complete Case Diary APIs (JSON & PDF across all chronological daily diaries)
 # ==============================================================================
 
+class CompleteDiaryEvidenceRef(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    evidenceId: Optional[str] = None
+    url: Optional[str] = None
+    type: Optional[str] = None
+    filename: Optional[str] = None
+    uploadedEvidence: Optional[bool] = None
+    typeLabel: Optional[str] = None
+    uploadDate: Optional[str] = None
+    uploadTime: Optional[str] = None
+    photoStatement: Optional[str] = None
+    description: Optional[str] = None
+
+
+class CompleteDiaryEntryResponse(CaseDiaryEntry):
+    evidence_refs: Optional[list[CompleteDiaryEvidenceRef]] = Field(default_factory=list)
+
+
+class CompleteDiaryItemResponse(CaseDiary):
+    diary_id: str
+    summary: Optional[str] = None
+    entries: list[CompleteDiaryEntryResponse]
+
+
+class CompleteDiaryResponse(BaseModel):
+    success: bool
+    case_id: str
+    fir_number: Optional[str]
+    total_diaries: int
+    pdf_url: str
+    case_pdf_url: Optional[str]
+    case_pdf_status: str
+    diaries: list[CompleteDiaryItemResponse]
+
+
 @router.get(
     "/case/{case_id}/complete-diary",
-    summary="Get Complete Case Diary by Case ID (JSON)"
+    summary="Get Complete Case Diary by Case ID (JSON)",
+    responses={200: {"model": CompleteDiaryResponse}},
 )
 def get_complete_case_diary_json(case_id: str, authenticated_user: AuthenticatedUser):
     """Returns all daily diaries and their entries for `case_id` in chronological order."""
@@ -672,14 +754,28 @@ def get_complete_case_diary_json(case_id: str, authenticated_user: Authenticated
     if not diary_docs:
         raise HTTPException(status_code=404, detail="No diaries found for this case.")
 
+    evidence_docs = list_evidence_for_case(case_id)
+    evidence_by_id = {doc["evidenceId"]: doc for doc in evidence_docs if doc.get("evidenceId")}
+    evidence_by_url = {doc[key]: doc for doc in evidence_docs
+                       for key in ("url", "fileUrl", "blobUrl") if doc.get(key)}
     diaries_out = []
     for d in diary_docs:
         d_id = str(d["_id"])
         entries_docs = get_entries_for_diary_from_mongodb(d_id)
-        model = build_case_diary_model_from_db(case_doc, d, entries_docs)
+        model = build_case_diary_model_from_db(case_doc, d, entries_docs, include_evidence_preview=False)
+        diary = model.model_dump()
+        for entry in diary["entries"]:
+            for ref in entry["evidence_refs"] or []:
+                ref.pop("preview", None)
+                url = ref.get("url") or ""
+                evidence = (evidence_by_url.get(url) or evidence_by_url.get(url.partition("?")[0])
+                            or evidence_by_id.get(ref.get("evidenceId")))
+                if evidence:
+                    ref["url"] = _resolve_evidence_url(evidence)
         diaries_out.append({
             "diary_id": d_id,
-            **model.model_dump()
+            "summary": d.get("summary"),
+            **diary
         })
 
     return {
@@ -928,7 +1024,7 @@ def update_progress(entry_id: str, req: UpdateProgressRequest, authenticated_use
     "/diary/{diary_id}/lock",
     summary="Explicitly Lock Case Diary with Signature"
 )
-def lock_diary(diary_id: str, req: LockDiaryRequest, authenticated_user: AuthenticatedUser):
+def lock_diary(diary_id: str, authenticated_user: AuthenticatedUser, req: Optional[LockDiaryRequest] = None):
     """
     Explicitly locks a Case Diary. Records timestamp, officer, digital signature,
     and audit trail, making that diary (only) read-only. Later progress goes to the
@@ -947,10 +1043,7 @@ def lock_diary(diary_id: str, req: LockDiaryRequest, authenticated_user: Authent
         locked_doc = lock_diary_in_mongodb(
             diary_id=diary_id,
             locked_by=authenticated_user,
-            officer_name=req.officer_name,
-            officer_rank=req.officer_rank,
-            signature_data=req.signature_data,
-            remarks=req.remarks,
+            signature_data=req.signature_data if req else None,
         )
         pdf = _publish_after_change(locked_doc.get("caseId"), diary_id)
         message = "Case Diary locked successfully."
@@ -1004,6 +1097,45 @@ EvidenceCategoryInput = Annotated[EvidenceCategory, WithJsonSchema({
 })]
 
 
+class EvidenceUploadItem(BaseModel):
+    id: str = Field(alias="_id")
+    caseId: str
+    firNumber: str
+    evidenceNo: int
+    evidenceId: str
+    evidenceCategory: str
+    description: str
+    originalFilename: str
+    storedFilename: str
+    fileSize: int
+    mimeType: str
+    uploadedById: str
+    uploadedBy: str
+    createdAt: str
+    updatedAt: str
+    uploadedAt: str
+    deletedAt: Optional[str]
+    diaryId: str
+    paragraphNo: Optional[int] = None
+    url: str
+
+
+class EvidenceUploadResponse(BaseModel):
+    success: bool
+    message: str
+    case_id: str
+    diary_id: str
+    diary_no: int
+    diary_date: str
+    count: int
+    evidence: list[EvidenceUploadItem]
+    pdf_download_url: Optional[str]
+    diary_pdf_url: Optional[str]
+    pdf_status: str
+    pdf_error: Optional[str] = None
+    retry_pdf_url: Optional[str] = None
+
+
 @router.post(
     "/{case_id}/evidence/upload",
     summary="Upload Evidence and Update Case Diary PDFs",
@@ -1014,13 +1146,14 @@ EvidenceCategoryInput = Annotated[EvidenceCategory, WithJsonSchema({
         Depends(HTTPBearer(auto_error=False, scheme_name="EvidenceBearer")),
         Depends(APIKeyCookie(name="accessToken", auto_error=False, scheme_name="EvidenceCookie")),
     ],
-    responses={200: {"description": "Evidence saved and both diary PDFs published"},
+    responses={200: {"description": "Evidence saved and both diary PDFs published", "model": EvidenceUploadResponse},
                401: {"description": "Invalid or missing authentication"},
                403: {"description": "CSRF validation failed"},
                404: {"description": "Case not found"},
                409: {"description": "Evidence was already processed and deleted, or the diary changed"},
                413: {"description": "Evidence file or batch exceeds upload limits"},
-               502: {"description": "Evidence saved. Use retry_pdf_url to publish the PDFs."},
+               502: {"description": "Evidence saved. Use retry_pdf_url to publish the PDFs.",
+                     "model": EvidenceUploadResponse},
                503: {"description": "Evidence storage is unavailable"}},
 )
 def upload_evidence(
@@ -1109,47 +1242,24 @@ def upload_evidence(
     failed = bool(pdf.get("pdf_error"))
     if failed:
         pdf.update(pdf_status="failed", pdf_download_url=None, download_url=None, diary_pdf_url=None)
-    missing_paragraphs = {
-        str(row["_id"]): int(row["paraNumber"].strip("()"))
-        for row in get_entries_for_diary_from_mongodb(selected_diary_id)
-        if str(row.get("paraNumber") or "").strip("()").isdigit()
-    } if any("paragraphNo" not in record for record in records) else {}
-    items = [
-        {"evidence_id": record["evidenceId"], "category": record["category"],
-         "evidence_category": record.get("evidenceCategory", record["category"]),
-         "paragraph_no": record.get("paragraphNo", missing_paragraphs.get(record.get("entryId"))),
-         "file_name": record["originalFilename"], "description": record["description"],
-         "id": str(record["_id"]), "url": record["url"], "file_url": record["url"]}
-        for record in records
-    ]
     response = {
         "success": not failed,
         "message": ("Evidence saved. Use retry_pdf_url to complete PDF publication."
                     if failed else "Evidence uploaded successfully"),
         "case_id": case_id,
         "diary_id": selected_diary_id,
-        "diary_number": str(target["diaryNo"]).zfill(2),
         "diary_no": int(target["diaryNo"]),
         "diary_date": target["diaryDate"],
-        "total_uploaded": len(records),
-        "evidences": items,
-        "total_evidence_uploaded": len(records),
-        "evidence": items,
-        **pdf,
+        "count": len(records),
+        "evidence": [_serialize_evidence_item(record) for record in records],
+        **{key: value for key, value in pdf.items() if key != "download_url"},
     }
-    if len(records) == 1:
-        record = records[0]
-        response.update(
-            evidence_id=record["evidenceId"], id=str(record["_id"]), entry_id=record["entryId"],
-            stored_filename=record["storedFilename"], original_filename=record["originalFilename"],
-            category=record["category"], mime_type=record["mimeType"], size_bytes=record["sizeBytes"],
-            url=record["url"], uploaded_at=record["uploadedAt"].replace(tzinfo=datetime.timezone.utc).isoformat(),
-        )
     return JSONResponse(status_code=502, content=response) if failed else response
 
 
 def _store_evidence_upload(case_id, fir_number, user_id, description, files, base, batch_key):
     stored_paths = []
+    stored_blobs = []
     records = []
     cleanup = True
     try:
@@ -1158,7 +1268,10 @@ def _store_evidence_upload(case_id, fir_number, user_id, description, files, bas
         os.makedirs(folder, mode=0o700, exist_ok=True)
         for offset, file in enumerate(files):
             oid = ObjectId()
-            stored_name = f"{oid}.{file['extension']}"
+            evidence_no = next_no + offset
+            evidence_id = f"{fir_number}-EVE-{evidence_no:02d}"
+            safe_id = re.sub(r"[^A-Za-z0-9_.-]", "_", evidence_id)
+            stored_name = safe_id + os.path.splitext(file["originalFilename"])[1]
             path = os.path.join(folder, stored_name)
             with open(path, "xb") as original:
                 stored_paths.append(path)
@@ -1172,19 +1285,23 @@ def _store_evidence_upload(case_id, fir_number, user_id, description, files, bas
                     preview.write(file["preview"])
                     preview.flush()
                     os.fsync(preview.fileno())
-            evidence_no = next_no + offset
+            with open(path, "rb") as original:
+                blob_url = upload_evidence_blob(
+                    f"evidences/{case_id}/{stored_name}", original.read(), file["mimeType"])
+            stored_blobs.append(blob_url)
+            blob_key = urllib.parse.unquote(urllib.parse.urlsplit(blob_url).path[1:])  # with its random suffix
             now = datetime.datetime.now(datetime.timezone.utc)
             now = now.replace(microsecond=now.microsecond // 1000 * 1000)
             file_url = f"{base}/python/api/evidence/{oid}/file"
             records.append({
                 "_id": oid, "caseId": case_id, "firNumber": fir_number,
-                "evidenceNo": evidence_no, "evidenceId": f"{fir_number}-EVE-{evidence_no:02d}",
+                "evidenceNo": evidence_no, "evidenceId": evidence_id,
                 "category": file["category"], "evidenceCategory": file["category"],
                 "description": description, "status": "stored",
                 "originalFilename": file["originalFilename"], "storedFilename": stored_name,
                 "originalFileName": file["originalFilename"], "fileSize": file["sizeBytes"],
                 "mimeType": file["mimeType"], "sizeBytes": file["sizeBytes"], "sha256": file["sha256"],
-                "localPath": path, "storageKey": f"{case_id}/{stored_name}", "url": file_url, "fileUrl": file_url,
+                "localPath": path, "storageKey": blob_key, "blobUrl": blob_url, "url": file_url, "fileUrl": file_url,
                 "uploadedById": user_id, "uploadedBy": user_id, "createdAt": now, "updatedAt": now,
                 "uploadedAt": now, "deletedAt": None, "uploadBatchKey": batch_key,
                 "uploadBatchIndex": offset,
@@ -1210,6 +1327,12 @@ def _store_evidence_upload(case_id, fir_number, user_id, description, files, bas
         raise HTTPException(503, "Evidence storage is unavailable. Retry the same request.") from None
     finally:
         if cleanup:
+            for blob in reversed(stored_blobs):
+                try:
+                    if not delete_evidence_blob(blob):
+                        logger.warning("Could not remove a staged evidence Blob.")
+                except OSError:
+                    logger.warning("Could not remove a staged evidence Blob.")
             for path in reversed(stored_paths):
                 try:
                     os.unlink(path)
@@ -1218,30 +1341,71 @@ def _store_evidence_upload(case_id, fir_number, user_id, description, files, bas
 
 
 def _evidence_metadata(doc):
-    private = {"localPath", "uploadBatchKey", "uploadBatchIndex", "uploadFingerprint"}
+    private = {"localPath", "blobUrl", "uploadBatchKey", "uploadBatchIndex", "uploadFingerprint"}
     return _serialize_doc({key: value for key, value in doc.items() if key not in private})
 
 
-@router.get(
+_EVIDENCE_LIST_FIELDS = (
+    "_id", "caseId", "firNumber", "evidenceNo", "evidenceId", "evidenceCategory",
+    "description", "originalFilename", "storedFilename", "fileSize", "mimeType",
+    "uploadedById", "uploadedBy", "createdAt", "updatedAt", "uploadedAt", "deletedAt",
+    "diaryId", "paragraphNo",
+)
+
+
+def _serialize_evidence_item(doc):
+    fields = {key: doc[key] for key in _EVIDENCE_LIST_FIELDS if key in doc}
+    # Fresh uploads have timezone-aware timestamps; MongoDB reads return naive UTC.
+    for key in ("createdAt", "updatedAt", "uploadedAt", "deletedAt"):
+        value = fields.get(key)
+        if isinstance(value, datetime.datetime) and value.tzinfo is not None:
+            fields[key] = value.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+    item = _serialize_doc(fields)
+    # Display name only: the stored file keeps its internal name and path.
+    if doc.get("evidenceId") and doc.get("storedFilename"):
+        original_name = doc.get("originalFilename") or doc["storedFilename"]
+        item["storedFilename"] = doc["evidenceId"] + os.path.splitext(original_name)[1]
+    item["url"] = _resolve_evidence_url(doc)
+    return item
+
+
+def _resolve_evidence_url(doc):
+    if doc.get("blobUrl"):
+        try:
+            url = sign_evidence_blob_url(doc["blobUrl"])
+        except OSError as exc:
+            raise HTTPException(503, f"Private evidence Blob links are unavailable. {exc} "
+                                     "Check EVIDENCE_BLOB_READ_WRITE_TOKEN.") from None
+    else:
+        base = _get_base_url()
+        parsed = urllib.parse.urlsplit(base)
+        if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.query or parsed.fragment:
+            raise HTTPException(503, "Evidence links are unavailable. Set BASE_URL to the public HTTPS API address.")
+        url = f"{base}/python/api/evidence/{doc['_id']}/file"
+    return url
+
+
+@evidence_listing_router.get(
     "/case/{case_id}/evidence",
-    summary="Get Evidence List for a Case"
+    summary="List All Evidence for a Case",
+    openapi_extra={"security": [{"EvidenceBearer": []}, {"EvidenceCookie": []}]},
+    responses={503: {"description": "Private Blob evidence links could not be issued"}},
 )
 def get_case_evidence_list(
     case_id: str,
     authenticated_user: AuthenticatedUser,
-    diary_id: Optional[str] = Query(None),
-    category: Optional[str] = Query(None),
 ):
-    """Returns all evidence records associated with `case_id`."""
+    """Returns non-deleted evidence in number order, including locked diaries.
+
+    Blob evidence returns its Blob URL. Legacy evidence uses the authenticated file route.
+    """
     _require_case(case_id, authenticated_user)
-    if diary_id:
-        _require_diary(diary_id, authenticated_user, case_id=case_id)
-    docs = list_evidence_for_case(case_id, diary_id=diary_id, category=category)
+    evidence = [_serialize_evidence_item(doc) for doc in list_evidence_for_case(case_id)]
     return {
         "success": True,
         "case_id": case_id,
-        "count": len(docs),
-        "evidence": [_evidence_metadata(d) for d in docs],
+        "count": len(evidence),
+        "evidence": evidence,
     }
 
 
@@ -1386,5 +1550,7 @@ router.add_api_route(
 # ==============================================================================
 
 app.include_router(router, prefix="/python/api", tags=["Case Diary Engine"])
+app.include_router(evidence_listing_router, prefix="/python/api", tags=["Case Diary Engine"])
+app.include_router(case_listing_router, prefix="/python/api", tags=["Case Diary Engine"])
 app.include_router(router, prefix="/api/python", include_in_schema=False)
 app.include_router(router, prefix="/api",        include_in_schema=False)

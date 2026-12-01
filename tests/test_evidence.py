@@ -19,7 +19,9 @@ from pypdf import PdfReader
 from pymongo.errors import OperationFailure
 from reportlab.pdfgen.canvas import Canvas
 
-from diary_test_support import IsolatedDiaryTest, USER_B
+from diary_test_support import (
+    EVIDENCE_BLOB_ORIGIN, EVIDENCE_BLOB_TOKEN, ORIGIN, PUBLIC_BLOB_ORIGIN, IsolatedDiaryTest, USER_B,
+)
 from igwa_diary import api, database, publisher
 from igwa_diary.evidence import EVIDENCE_STATEMENTS
 
@@ -105,22 +107,28 @@ class EvidenceTests(IsolatedDiaryTest):
             report = ("witness_statement.pdf", report_bytes(), "application/pdf")
             first = self.upload_ok(client, case_id, "PHOTOGRAPH", [photo])
             self.assertEqual(first["diary_id"], diary_id)
-            self.assertEqual(first["category"], "PHOTOGRAPH")
+            self.assertEqual(first["evidence"][0]["evidenceCategory"], "PHOTOGRAPH")
             batch = self.upload_ok(client, case_id, ["PHOTOGRAPH", "PDF_REPORT"], [photo, report])
-            self.assertEqual(batch["total_evidence_uploaded"], 2)
-            self.assertEqual(batch["evidence"], batch["evidences"])
-            self.assertEqual([item["category"] for item in batch["evidence"]], ["PHOTOGRAPH", "PDF_REPORT"])
-            self.assertEqual([item["evidence_category"] for item in batch["evidence"]], ["PHOTOGRAPH", "PDF_REPORT"])
-            self.assertEqual([item["paragraph_no"] for item in batch["evidence"]], [4, 5])
-            self.assertEqual([item["evidence_id"] for item in batch["evidence"]],
+            self.assertEqual(batch["count"], 2)
+            self.assertTrue({"evidences", "total_evidence_uploaded", "diary_number", "download_url"}.isdisjoint(batch))
+            self.assertNotIn("url", first)
+            listing = client.get(f"{ROOT}/case/{case_id}/evidence").json()["evidence"]
+            self.assertEqual(first["evidence"], listing[:1])
+            self.assertEqual(batch["evidence"], listing[1:])
+            expected_fields = {"success", "message", "case_id", "count", "diary_id", "diary_no",
+                               "diary_date", "evidence", "pdf_download_url", "diary_pdf_url", "pdf_status"}
+            self.assertEqual(set(first), expected_fields)
+            self.assertEqual(set(batch), expected_fields)
+            self.assertEqual([item["evidenceCategory"] for item in batch["evidence"]], ["PHOTOGRAPH", "PDF_REPORT"])
+            self.assertTrue(all({"evidence_category", "file_url"}.isdisjoint(item) for item in batch["evidence"]))
+            self.assertEqual([item["paragraphNo"] for item in batch["evidence"]], [4, 5])
+            self.assertEqual([item["evidenceId"] for item in batch["evidence"]],
                              ["FIR/0286/2026-EVE-02", "FIR/0286/2026-EVE-03"])
-            self.assertEqual(batch["evidence"][1]["file_url"], batch["evidence"][1]["url"])
             self.assertEqual(batch["pdf_status"], "current")
-            self.assertEqual(batch["download_url"], batch["pdf_download_url"])
-            self.assertTrue(batch["download_url"].startswith("https://test.public.blob.vercel-storage.com/"))
+            self.assertTrue(batch["pdf_download_url"].startswith("https://test.public.blob.vercel-storage.com/"))
             current_case = self.db.cases.find_one({"_id": ObjectId(case_id)})
             diary = self.db.case_diaries.find_one({"_id": ObjectId(diary_id)})
-            self.assertEqual(current_case["casePdfUrl"], batch["download_url"])
+            self.assertEqual(current_case["casePdfUrl"], batch["pdf_download_url"])
             self.assertEqual(diary["pdfUrl"], batch["diary_pdf_url"])
             self.assertEqual(diary["pdfRevision"], diary["contentRevision"])
             self.assertTrue(current_case["casePdfFingerprint"])
@@ -140,8 +148,8 @@ class EvidenceTests(IsolatedDiaryTest):
                 self.assertNotEqual(rolled["diary_id"], diary_id)
                 self.assertEqual(database.get_entries_for_diary_from_mongodb(diary_id), locked_rows)
                 diary_id = rolled["diary_id"]
-            self.assertEqual(rolled["evidence_id"], "FIR/0286/2026-EVE-05")
-            self.assertEqual(rolled["diary_number"], "03")
+            self.assertEqual(rolled["evidence"][0]["evidenceId"], "FIR/0286/2026-EVE-05")
+            self.assertEqual(rolled["diary_no"], 3)
             paragraphs = [entry.para_number for diary in database.load_case_snapshot(case_id)[1]
                           for entry in diary.entries]
             self.assertEqual(paragraphs, [f"({i:02d})" for i in range(1, len(paragraphs) + 1)])
@@ -194,7 +202,7 @@ class EvidenceTests(IsolatedDiaryTest):
             response = failure.json()
             self.assertFalse(response["success"])
             self.assertEqual(response["pdf_status"], "failed")
-            self.assertTrue(all(response[key] is None for key in ("pdf_download_url", "download_url", "diary_pdf_url")))
+            self.assertTrue(all(response[key] is None for key in ("pdf_download_url", "diary_pdf_url")))
             self.assertTrue(self.db.cases.find_one({"_id": ObjectId(case_id)})["casePdfUrl"])
             self.assertEqual(self.db.evidences.count_documents({}), 1)
         with self.client() as client:
@@ -207,7 +215,7 @@ class EvidenceTests(IsolatedDiaryTest):
             case_id = case["case_id"]
             original = image_bytes()
             batches = [
-                ("PHOTOGRAPH", [("scene.png", original, "image/png")]),
+                ("PHOTOGRAPH", [("scene.PNG", original, "image/png")]),
                 ("PHOTOGRAPH", [("front.png", original, "image/png"), ("side.png", original, "image/png")]),
                 ("VIDEO", [("scene.mp4", video_bytes(), "video/mp4")]),
                 ("VIDEO", [("front.mp4", video_bytes(), "video/mp4"), ("side.mp4", video_bytes(), "video/mp4")]),
@@ -217,20 +225,20 @@ class EvidenceTests(IsolatedDiaryTest):
                 ("OTHER", [("note.txt", b"Synthetic note", "text/plain")]),
             ]
             expected_no = 1
+            originals = {}
             for category, files in batches:
                 with self.subTest(category=category, file_count=len(files)):
                     uploads_before = self.upload.call_count
                     result = self.upload_ok(client, case_id, category, files, description="null")
                     self.assertEqual(self.upload.call_count - uploads_before, 2)
                     self.assertEqual(result["pdf_status"], "current")
-                    self.assertEqual(result["download_url"], result["pdf_download_url"])
-                    self.assertNotEqual(result["download_url"], result["diary_pdf_url"])
-                    self.assertEqual(result["total_uploaded"], len(files))
-                    for item, file in zip(result["evidences"], files):
-                        self.assertEqual(item["evidence_id"], f"FIR/0286/2026-EVE-{expected_no:02d}")
+                    self.assertNotEqual(result["pdf_download_url"], result["diary_pdf_url"])
+                    self.assertEqual(result["count"], len(files))
+                    for item, file in zip(result["evidence"], files):
+                        self.assertEqual(item["evidenceId"], f"FIR/0286/2026-EVE-{expected_no:02d}")
                         self.assertEqual(item["description"], "")
-                        record = self.db.evidences.find_one({"_id": ObjectId(item["id"])})
-                        link = urlsplit(item["url"])
+                        record = self.db.evidences.find_one({"_id": ObjectId(item["_id"])})
+                        link = urlsplit(record["fileUrl"])
                         downloaded = client.get(link.path)
                         self.assertEqual(downloaded.content, file[1])
                         self.assertEqual(downloaded.headers["cache-control"], "private, no-store")
@@ -240,11 +248,14 @@ class EvidenceTests(IsolatedDiaryTest):
                             self.assertEqual(part.content, file[1][:4])
                         self.assertEqual(record["sha256"], hashlib.sha256(file[1]).hexdigest())
                         self.assertEqual(record["evidenceCategory"], category)
-                        self.assertEqual(record["paragraphNo"], item["paragraph_no"])
+                        self.assertEqual(record["paragraphNo"], item["paragraphNo"])
                         self.assertEqual(record["status"], "stored")
                         self.assertEqual(record["fileSize"], len(file[1]))
-                        self.assertEqual(record["fileUrl"], item["file_url"])
+                        self.assertEqual(record["blobUrl"], item["url"])
                         self.assertEqual(record["diaryId"], result["diary_id"])
+                        self.assertEqual(record["storedFilename"],
+                                         item["evidenceId"].replace("/", "_") + Path(file[0]).suffix)
+                        originals[expected_no] = (file[1], record["mimeType"])
                         expected_no += 1
                     if category != "PHOTOGRAPH":
                         data = client.get(f"{ROOT}/download-pdf/{result['diary_id']}").content
@@ -254,10 +265,36 @@ class EvidenceTests(IsolatedDiaryTest):
                                 action = annot.get_object().get("/A", {})
                                 if action.get("/URI"):
                                     links.append(action["/URI"])
-                        self.assertIn(result["evidences"][0]["url"], links)
-                        last = self.db.case_diary_entries.find_one({"_id": ObjectId(result["entry_id"])}) if len(files) == 1 else None
+                        first_record = self.db.evidences.find_one({"_id": ObjectId(result["evidence"][0]["_id"])})
+                        self.assertIn(first_record["fileUrl"], links)
+                        last = self.db.case_diary_entries.find_one({"_id": ObjectId(first_record["entryId"])}) if len(files) == 1 else None
                         if last:
                             self.assertEqual(last["entryText"]["hi"], EVIDENCE_STATEMENTS[category])
+            listing_url = f"{ROOT}/case/{case_id}/evidence"
+            first = client.get(listing_url).json()
+            self.assertEqual(first["count"], len(originals))
+            self.assertEqual([item["evidenceNo"] for item in first["evidence"]], list(originals))
+            self.assertEqual({item["evidenceCategory"] for item in first["evidence"]},
+                             {category for category, _ in batches})
+            refreshed = client.get(listing_url).json()
+            for item, fresh in zip(first["evidence"], refreshed["evidence"]):
+                self.assertEqual(set(item), {
+                    "_id", "caseId", "firNumber", "evidenceNo", "evidenceId", "evidenceCategory",
+                    "description", "originalFilename", "storedFilename", "fileSize", "mimeType",
+                    "uploadedById", "uploadedBy", "createdAt", "updatedAt", "uploadedAt", "deletedAt",
+                    "diaryId", "paragraphNo", "url",
+                })
+                internal = self.db.evidences.find_one({"_id": ObjectId(item["_id"])})
+                self.assertEqual(item["storedFilename"],
+                                 item["evidenceId"] + Path(internal["storedFilename"]).suffix)
+                self.assertTrue({"category", "status", "originalFileName", "sizeBytes", "sha256",
+                                 "storageKey", "fileUrl", "entryId"} <= internal.keys())
+                self.assertEqual(fresh["url"], item["url"])
+                self.assertEqual(item["url"], internal["blobUrl"])
+                self.assertTrue(item["url"].startswith(f"{PUBLIC_BLOB_ORIGIN}/evidences/{case_id}/"))
+                self.assertTrue(item["url"].endswith("/" + internal["storageKey"].rsplit("/", 1)[1]))
+                self.assertNotEqual(item["url"].rsplit("/", 1)[1], internal["storedFilename"])  # random suffix
+                self.assertEqual(self.evidence_blobs[item["url"]], originals[item["evidenceNo"]])
 
     def test_validation_rejects_whole_batch(self):
         with self.client() as client:
@@ -290,20 +327,134 @@ class EvidenceTests(IsolatedDiaryTest):
             self.db.evidences.insert_one({"caseId": case_id, "evidenceId": "EVD-OLD-20261130-0012",
                                           "deletedAt": datetime.now(timezone.utc)})
             first = self.upload_ok(client, case_id, "OTHER", [("first.txt", b"First", "text/plain")])
-            self.assertEqual(first["evidence_id"], "FIR/0286/2026-EVE-13")
-            self.assertEqual(self.upload_ok(client, case_id, "OTHER",
-                                           [("first.txt", b"First", "text/plain")])["id"], first["id"])
+            self.assertEqual(first["evidence"][0]["evidenceId"], "FIR/0286/2026-EVE-13")
+            retried = self.upload_ok(client, case_id, "OTHER", [("first.txt", b"First", "text/plain")])
+            self.assertEqual(retried["evidence"], first["evidence"])
             self.assertEqual(self.db.evidences.count_documents({"caseId": case_id}), 2)
 
-    def test_legacy_lowercase_category_can_be_filtered(self):
+    def test_listing_only_requires_case_and_preserves_legacy_evidence(self):
         with self.client() as client:
             case_id = self.create(client)["case_id"]
-            self.db.evidences.insert_one({"caseId": case_id, "evidenceId": "EVD-OLD-20261130-0001",
-                                          "category": "photograph"})
             url = f"{ROOT}/case/{case_id}/evidence"
-            found = client.get(url, params={"category": "PHOTOGRAPH"})
-            self.assertEqual(found.json()["count"], 1)
-            self.assertEqual(found.json()["evidence"][0]["category"], "photograph")
+            self.assertEqual(client.get(url).json(), {"success": True, "case_id": case_id, "count": 0, "evidence": []})
+            legacy = {"caseId": case_id, "evidenceId": "EVD-OLD-20261130-0001", "category": "photograph",
+                      "storedFilename": "old.png", "url": "https://old.example/evidence/file"}
+            legacy_id = self.db.evidences.insert_one(legacy).inserted_id
+            found = client.get(url).json()["evidence"][0]
+            self.assertNotIn("category", found)
+            self.assertEqual(found["storedFilename"], "EVD-OLD-20261130-0001.png")
+            self.assertEqual(found["url"], f"{ORIGIN}{ROOT}/evidence/{legacy_id}/file")
+            with patch.dict("os.environ", {"BASE_URL": "", "NGROK_DOMAIN": ""}):
+                missing = client.get(url)
+            self.assertEqual(missing.status_code, 503)
+            self.assertIn("BASE_URL", missing.json()["detail"])
+            self.assertEqual(self.db.evidences.find_one({"_id": legacy_id}), legacy)
+            operation = client.get("/openapi.json").json()["paths"][f"{ROOT}/case/{{case_id}}/evidence"]["get"]
+            self.assertEqual([(p["name"], p["in"]) for p in operation["parameters"]], [("case_id", "path")])
+            self.assertNotIn("requestBody", operation)
+            for alias in ("/api", "/api/python"):
+                self.assertEqual(client.get(f"{alias}/case/{case_id}/evidence").status_code, 404)
+
+    def test_failed_private_upload_cleans_up_staged_blob(self):
+        with self.client() as client:
+            case_id = self.create(client)["case_id"]
+            upload = api.upload_evidence_blob
+            calls = 0
+
+            def fail_second(*args):
+                nonlocal calls
+                calls += 1
+                if calls == 2:
+                    raise OSError("Store unavailable")
+                return upload(*args)
+
+            files = [("first.txt", b"First", "text/plain"), ("second.txt", b"Second", "text/plain")]
+            with patch.object(api, "upload_evidence_blob", side_effect=fail_second):
+                response = self.upload_batch(client, case_id, "OTHER", files)
+            self.assertEqual(response.status_code, 503)
+            self.assertFalse(self.evidence_blobs)
+            self.assertEqual(self.db.evidences.count_documents({}), 0)
+
+    def test_missing_blob_token_saves_nothing(self):
+        with self.client() as client:
+            case_id = self.create(client)["case_id"]
+            with patch.dict("os.environ", {"BLOB_READ_WRITE_TOKEN": "", "VERCEL_BLOB_TOKEN": ""}):
+                response = self.upload_batch(client, case_id, "OTHER", [("note.txt", b"Note", "text/plain")])
+            self.assertEqual(response.status_code, 503)
+            self.assertEqual(self.db.evidences.count_documents({}), 0)
+
+    def test_earlier_private_blob_evidence_is_still_signed(self):
+        with self.client() as client:
+            case_id = self.create(client)["case_id"]
+            url = f"{EVIDENCE_BLOB_ORIGIN}/evidence/{case_id}/old.txt"
+            self.evidence_blobs[url] = (b"Old", "text/plain")
+            self.db.evidences.insert_one({"caseId": case_id, "evidenceId": "EVD-OLD-1", "blobUrl": url})
+            with patch.dict("os.environ", {"EVIDENCE_BLOB_READ_WRITE_TOKEN": EVIDENCE_BLOB_TOKEN}):
+                found = client.get(f"{ROOT}/case/{case_id}/evidence").json()["evidence"][0]
+            self.assertEqual(self.read_signed_evidence_blob(found["url"]), (b"Old", "text/plain"))
+
+    def test_complete_diary_resolves_evidence_without_exposing_previews(self):
+        with self.client() as client, self.client(USER_B) as other:
+            case = self.create(client)
+            case_id, diary_id = case["case_id"], case["diary_id"]
+            complete_url = f"{ROOT}/case/{case_id}/complete-diary"
+            empty = client.get(complete_url)
+            self.assertEqual(empty.status_code, 200)
+            self.assertTrue(all(not entry["evidence_refs"] for entry in empty.json()["diaries"][0]["entries"]))
+
+            photo = self.upload_ok(client, case_id, "PHOTOGRAPH", [("photo.png", image_bytes(), "image/png")])
+            public = photo["evidence"][0]
+            current = client.get(complete_url).json()
+            self.assertEqual(current["case_pdf_url"], photo["pdf_download_url"])
+            self.assertEqual(current["case_pdf_status"], "current")
+            pdf = PdfReader(io.BytesIO(client.get(current["pdf_url"]).content))
+            self.assertTrue(any(page.images for page in pdf.pages))
+            self.assertEqual(client.post(f"{ROOT}/diary/{diary_id}/lock").status_code, 200)
+
+            note = self.upload_ok(client, case_id, "OTHER", [("note.txt", b"Signed note", "text/plain")])
+            private = note["evidence"][0]
+            self.assertNotEqual(note["diary_id"], diary_id)
+            private_blob = f"{EVIDENCE_BLOB_ORIGIN}/evidence/{case_id}/note.txt"
+            self.evidence_blobs[private_blob] = (b"Signed note", "text/plain")
+            self.db.evidences.update_one({"_id": ObjectId(private["_id"])}, {"$set": {"blobUrl": private_blob}})
+            private_doc = self.db.evidences.find_one({"_id": ObjectId(private["_id"])})
+            legacy = self.db.evidences.insert_one({
+                "caseId": case_id, "diaryId": note["diary_id"], "evidenceId": "EVD-LEGACY",
+                "localPath": private_doc["localPath"], "mimeType": "text/plain",
+            }).inserted_id
+            self.db.case_diary_entries.update_one(
+                {"_id": ObjectId(private_doc["entryId"])},
+                {"$push": {"supportedUrls": {
+                    "evidenceId": "EVD-LEGACY", "type": "OTHER", "description": "Keep this",
+                    "preview": "data:image/png;base64,obsolete",
+                }}},
+            )
+            with patch.dict("os.environ", {"EVIDENCE_BLOB_READ_WRITE_TOKEN": EVIDENCE_BLOB_TOKEN}):
+                result = client.get(complete_url)
+                self.assertEqual(result.status_code, 200, result.text)
+                diaries = result.json()["diaries"]
+                self.assertEqual(len(diaries), 2)
+                refs = {ref["evidenceId"]: ref for d in diaries for entry in d["entries"]
+                        for ref in entry["evidence_refs"] or []}
+                listing = {item["evidenceId"]: item for item in
+                           client.get(f"{ROOT}/case/{case_id}/evidence").json()["evidence"]}
+                self.assertEqual(set(refs), set(listing))
+                self.assertTrue(all("preview" not in ref for ref in refs.values()))
+                self.assertEqual(refs[public["evidenceId"]]["url"], listing[public["evidenceId"]]["url"])
+                signed = refs[private["evidenceId"]]["url"]
+                self.assertNotEqual(signed, listing[private["evidenceId"]]["url"])
+                self.assertEqual(self.read_signed_evidence_blob(signed), (b"Signed note", "text/plain"))
+                self.assertEqual(urlsplit(signed).path, urlsplit(listing[private["evidenceId"]]["url"]).path)
+                legacy_ref = refs["EVD-LEGACY"]
+                self.assertEqual(legacy_ref["description"], "Keep this")
+                self.assertEqual(legacy_ref["url"], listing["EVD-LEGACY"]["url"])
+                self.assertEqual(client.get(urlsplit(legacy_ref["url"]).path).content, b"Signed note")
+                before = len(self.evidence_delegations)
+                self.assertEqual(other.get(complete_url).status_code, 404)
+                self.assertEqual(other.get(f"{ROOT}/evidence/{legacy}/file").status_code, 404)
+                self.assertEqual(len(self.evidence_delegations), before)
+            schema = client.get("/openapi.json").json()["components"]["schemas"]["CompleteDiaryEvidenceRef"]
+            self.assertNotIn("preview", schema["properties"])
 
     def test_locked_diary_replay_does_not_replace_its_pdf(self):
         with self.client() as client:
@@ -318,7 +469,7 @@ class EvidenceTests(IsolatedDiaryTest):
             self.assertEqual(previous, first["diary_pdf_url"])
             retry = self.upload_batch(client, case_id, "OTHER", files)
             self.assertEqual(retry.status_code, 502)
-            self.assertEqual(retry.json()["evidences"], first["evidences"])
+            self.assertEqual(retry.json()["evidence"], first["evidence"])
             self.assertEqual(self.db.case_diaries.find_one({"_id": ObjectId(diary_id)})["pdfUrl"], previous)
             self.assertEqual(self.db.evidences.count_documents({}), 1)
 
@@ -344,7 +495,7 @@ class EvidenceTests(IsolatedDiaryTest):
                 uploads = list(pool.map(upload_parallel, range(6)))
                 self.assertEqual(lock.result().status_code, 200)
                 self.assertEqual(progress.result().status_code, 200)
-            ids = {batch["evidence_id"] for batch in uploads}
+            ids = {batch["evidence"][0]["evidenceId"] for batch in uploads}
             self.assertEqual(ids, {f"FIR/0286/2026-EVE-{i:02d}" for i in range(2, 8)})
 
             locked_entries = database.get_entries_for_diary_from_mongodb(first["diary_id"])
@@ -352,7 +503,13 @@ class EvidenceTests(IsolatedDiaryTest):
             later = self.upload_ok(client, case_id, "OTHER",
                                    [("a.txt", b"Later A", "text/plain"), ("b.txt", b"Later B", "text/plain")])
             self.assertNotEqual(later["diary_id"], first["diary_id"])
-            self.assertEqual(later["evidences"][0]["evidence_id"], "FIR/0286/2026-EVE-08")
+            self.db.evidences.update_one({"_id": ObjectId(later["evidence"][-1]["_id"])},
+                                         {"$set": {"deletedAt": datetime.now(timezone.utc)}})
+            listing = client.get(f"{ROOT}/case/{case_id}/evidence").json()
+            self.assertEqual([item["evidenceNo"] for item in listing["evidence"]], list(range(1, 9)))
+            self.assertIn(first["diary_id"], {item["diaryId"] for item in listing["evidence"]})
+            self.assertIn(later["diary_id"], {item["diaryId"] for item in listing["evidence"]})
+            self.assertEqual(later["evidence"][0]["evidenceId"], "FIR/0286/2026-EVE-08")
             self.assertEqual(locked_entries, database.get_entries_for_diary_from_mongodb(first["diary_id"]))
             new_entries = database.get_entries_for_diary_from_mongodb(later["diary_id"])
             self.assertEqual(new_entries[-1]["activityDate"], locked_entries[2]["activityDate"])
@@ -378,7 +535,7 @@ class EvidenceTests(IsolatedDiaryTest):
             failure = self.upload_batch(client, case_id, "OTHER", files)
             self.assertEqual(failure.status_code, 502)
             failed_pdf = failure.json()
-            self.assertEqual(failed_pdf["evidences"][0]["evidence_id"], "FIR/0286/2026-EVE-03")
+            self.assertEqual(failed_pdf["evidence"][0]["evidenceId"], "FIR/0286/2026-EVE-03")
             self.assertEqual(failed_pdf["pdf_status"], "failed")
             self.assertFalse(self.delete.called)
             self.assertEqual(self.db.cases.find_one({"_id": ObjectId(case_id)})["casePdfUrl"],
@@ -396,7 +553,7 @@ class EvidenceTests(IsolatedDiaryTest):
             calls = self.upload.call_count
             with ThreadPoolExecutor(max_workers=2) as pool:
                 retried = list(pool.map(lambda _: self.upload_ok(client, case_id, "OTHER", files), range(2)))
-            self.assertTrue(all(result["evidences"] == failed_pdf["evidences"] for result in retried))
+            self.assertTrue(all(result["evidence"] == failed_pdf["evidence"] for result in retried))
             self.assertEqual(self.upload.call_count, calls)
             self.assertEqual(self.db.evidences.count_documents({}), 2)
 
@@ -408,18 +565,19 @@ class EvidenceTests(IsolatedDiaryTest):
             file = ("photo.heic", heif.getvalue(), "image/heic")
             first = self.upload_ok(a, a_case, "PHOTOGRAPH", [file], description="Synthetic photograph")
             heif_result = self.upload_ok(a, a_case, "PHOTOGRAPH", [("photo.heif", heif.getvalue(), "image/heif")])
-            self.assertEqual(heif_result["evidence_id"], "FIR/0286/2026-EVE-02")
+            self.assertEqual(heif_result["evidence"][0]["evidenceId"], "FIR/0286/2026-EVE-02")
             other = self.upload_ok(b, b_case, "OTHER", [("note.txt", b"User B", "text/plain")])
-            self.assertEqual(first["evidence_id"], other["evidence_id"])
-            self.assertNotEqual(first["url"], other["url"])
-            evidence = self.db.evidences.find_one({"_id": ObjectId(first["id"])})
+            self.assertEqual(first["evidence"][0]["evidenceId"], other["evidence"][0]["evidenceId"])
+            self.assertNotEqual(first["evidence"][0]["url"], other["evidence"][0]["url"])
+            evidence = self.db.evidences.find_one({"_id": ObjectId(first["evidence"][0]["_id"])})
             with Image.open(evidence["localPath"] + ".preview.png") as preview:
                 self.assertEqual(preview.size, (400, 100))
-            path = urlsplit(first["url"]).path
+            path = urlsplit(evidence["fileUrl"]).path
             self.assertEqual(a.get(path).content, heif.getvalue())
             self.assertEqual(b.get(path).status_code, 404)
             self.assertEqual(logged_out.get(path).status_code, 401)
-            self.assertEqual(b.get(f"{ROOT}/evidence/{first['evidence_id']}").json()["evidence"]["caseId"], b_case)
+            evidence_id = first["evidence"][0]["evidenceId"]
+            self.assertEqual(b.get(f"{ROOT}/evidence/{evidence_id}").json()["evidence"]["caseId"], b_case)
 
             pdf = a.get(f"{ROOT}/download-pdf/{first['diary_id']}").content
             image_sizes = [(asset.image.width, asset.image.height)

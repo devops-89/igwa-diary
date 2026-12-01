@@ -381,12 +381,19 @@
                             <img src="{{ sig_data }}" alt="हस्ताक्षर" class="signature-img" />
                             {% endif %}
                             {% endif %}
+                            {% if diary.is_locked %}
+                            <div class="sub-officer">{{ diary.investigating_officer_name }}</div>
+                            <div class="sub-date">{{ diary.submission_date or diary.diary_date or diary.fir_date }}</div>
+                            <div class="sub-rank">पु० अ० नि०</div>
+                            <div class="sub-station">{{ diary.police_station }}</div>
+                            {% else %}
                             {% if diary.investigating_officer_name and diary.investigating_officer_name != '[अनुसंधानकर्ता]' %}
                             <div class="sub-officer">({{ diary.investigating_officer_name }})</div>
                             {% endif %}
                             <div class="sub-date">{{ diary.submission_date or diary.diary_date or diary.fir_date }}</div>
                             <div class="sub-rank">{{ diary.investigating_officer_rank or 'पु०अ०नि०' }}</div>
                             <div class="sub-station">{{ diary.police_station }} थाना</div>
+                            {% endif %}
                         </div>
                     </div>
                     {% endif %}
