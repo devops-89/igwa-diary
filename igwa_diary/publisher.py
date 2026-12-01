@@ -2,6 +2,9 @@
 Publishes Form 120A PDFs to Vercel Blob Storage and records their URLs:
 - the cumulative PDF of a case (all its diaries), on the case document;
 - the PDF of a single diary, in the diary's `pdfUrl` / `downloadUrl`.
+
+This is the common case diary PDF service: every workflow renders through it, and the
+published PDF of a locked diary is reused instead of being rendered again.
 """
 
 import re
@@ -12,20 +15,23 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from igwa_diary import get_diary_pdf, get_complete_case_diary_pdf
+from igwa_diary.formatters.pdf_formatter import PdfRenderError, merge_pdfs
+from igwa_diary.models import CaseDiary
 from igwa_diary.database import (
     get_db,
     load_diary_snapshot,
     current_pdf_url,
     save_published_pdf,
     forget_superseded_pdf,
-    load_case_snapshot,
+    load_case_pdf_parts,
+    finalized_pdf_url,
     case_pdf_fingerprint,
     current_case_pdf_url,
     save_published_case_pdf,
     forget_superseded_case_pdf,
     build_case_diary_model_from_db,
 )
-from igwa_diary.storage import upload_pdf_to_blob, delete_blob, is_blob_url
+from igwa_diary.storage import upload_pdf_to_blob, download_blob, delete_blob, is_blob_url
 
 logger = logging.getLogger("igwa_diary.publisher")
 
@@ -65,14 +71,42 @@ def blob_pdf_filename(fir_number: str, record_id: str) -> str:
     return f"case_diary_{clean_fir}_{record_id}.pdf"
 
 
-def publish_diary_pdf(diary_id: str) -> str:
+def final_diary_pdf(url: str) -> bytes:
+    """The stored PDF of a locked diary. An unreadable one is never replaced by a fresh render."""
+    pdf_bytes = download_blob(url)
+    if not pdf_bytes or not pdf_bytes.startswith(b"%PDF"):
+        raise PdfPublishError("The final PDF of a locked diary could not be retrieved.")
+    return pdf_bytes
+
+
+def render_case_pdf(models: List[CaseDiary], final_urls: List[Optional[str]]) -> bytes:
+    """
+    Cumulative PDF in diary order: the pages of finalized diaries are copied from their
+    published files, and each run of other diaries is rendered together.
+    """
+    parts: List[bytes] = []
+    pending: List[CaseDiary] = []
+    for model, url in zip(models, final_urls):
+        if not url:
+            pending.append(model)
+            continue
+        if pending:
+            parts.append(get_complete_case_diary_pdf(pending))
+            pending = []
+        parts.append(final_diary_pdf(url))
+    if pending:
+        parts.append(get_complete_case_diary_pdf(pending))
+    return merge_pdfs(parts)
+
+
+def publish_diary_pdf(diary_id: str, *, preserve_locked: bool = False) -> str:
     """
     Returns the Blob URL of a PDF showing the diary's latest saved content, rendering
     and uploading one only if the stored PDF is outdated. Safe to call repeatedly.
     Raises PdfPublishError; the previously published PDF is then left untouched.
     """
     diary_id = str(diary_id)
-    return _publish_locked(f"diary {diary_id}", lambda: _diary_target(diary_id))
+    return _publish_locked(f"diary {diary_id}", lambda: _diary_target(diary_id, preserve_locked=preserve_locked))
 
 
 def publish_case_pdf(case_id: str) -> str:
@@ -81,8 +115,12 @@ def publish_case_pdf(case_id: str) -> str:
     return _publish_locked(f"case {case_id}", lambda: _case_target(case_id))
 
 
-def _diary_target(diary_id: str) -> _Target:
+def _diary_target(diary_id: str, *, preserve_locked: bool = False) -> _Target:
     diary_doc, case_doc, entries = load_diary_snapshot(diary_id)
+    current_url = current_pdf_url(diary_doc, entries) or finalized_pdf_url(diary_doc, entries)
+    locked = preserve_locked and diary_doc.get("isLocked")
+    if locked and not current_url:
+        raise PdfPublishError("The locked diary PDF must be published through PDF recovery.")
 
     def render():
         diary = build_case_diary_model_from_db(case_doc, diary_doc, entries)
@@ -90,21 +128,23 @@ def _diary_target(diary_id: str) -> _Target:
 
     return _Target(
         label=f"diary {diary_id}",
-        current_url=current_pdf_url(diary_doc, entries),
+        current_url=current_url,
         render=render,
         save=lambda url: save_published_pdf(diary_doc, url),
         stored_url=lambda: (get_db()["case_diaries"].find_one({"_id": diary_doc["_id"]}) or {}).get("pdfUrl"),
-        superseded=[u for u in diary_doc.get("supersededPdfUrls") or [] if u != diary_doc.get("pdfUrl")],
+        superseded=[] if locked else [
+            u for u in diary_doc.get("supersededPdfUrls") or [] if u != diary_doc.get("pdfUrl")
+        ],
         forget=lambda url: forget_superseded_pdf(diary_doc["_id"], url),
     )
 
 
 def _case_target(case_id: str) -> _Target:
-    case_doc, models = load_case_snapshot(case_id)
+    case_doc, models, final_urls = load_case_pdf_parts(case_id)
     fingerprint = case_pdf_fingerprint(models)
 
     def render():
-        return (get_complete_case_diary_pdf(models),
+        return (render_case_pdf(models, final_urls),
                 blob_pdf_filename(models[0].fir_number, f"complete_{case_id}"))
 
     return _Target(
@@ -143,8 +183,11 @@ def _publish(load: Callable[[], _Target]) -> str:
 
         try:
             pdf_bytes, filename = target.render()
+        except PdfPublishError:
+            raise
         except Exception as e:
-            logger.error(f"PDF generation failed for {target.label}: {type(e).__name__}")
+            reason = f" {e}" if isinstance(e, PdfRenderError) else ""
+            logger.error(f"PDF generation failed for {target.label}: {type(e).__name__}{reason}")
             raise PdfPublishError("PDF generation failed.") from e
         if not pdf_bytes or not pdf_bytes.startswith(b"%PDF"):
             raise PdfPublishError("PDF generation failed.")

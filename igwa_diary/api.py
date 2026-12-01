@@ -9,15 +9,18 @@ Saves diary to 'case_diaries' and entries to 'case_diary_entries'.
 Returns: case_id, diary_id, pdf_download_url.
 """
 
-from fastapi import FastAPI, APIRouter, HTTPException, Request, Response, UploadFile, File, Form, Query
+from fastapi import FastAPI, APIRouter, Depends, HTTPException, Request, Response, UploadFile, File, Form, Path, Query
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
-from typing import List, Optional, Any
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.security import APIKeyCookie, HTTPBearer
+from pydantic import BaseModel, Field, WithJsonSchema
+from typing import Annotated, List, Optional, Any
 import os
-import re
 import base64
+import hashlib
+import json
+import shutil
 import asyncio
 import threading
 import urllib.parse
@@ -26,6 +29,7 @@ import datetime
 import zoneinfo
 from typing import Dict, Tuple
 from bson import ObjectId
+from pymongo.errors import PyMongoError
 
 try:
     from dotenv import load_dotenv
@@ -33,6 +37,9 @@ try:
 except ImportError:
     pass
 
+from igwa_diary.evidence import (
+    EvidenceCategory, MAX_BATCH_SIZE, MAX_DESCRIPTION_LENGTH, MAX_FILES, validate_evidence_file,
+)
 from igwa_diary.auth import AuthenticatedRoute, AuthenticatedUser, trusted_origins
 from igwa_diary.models import (
     FIRMetadata, ApiResponse, CaseDiaryResponse, DiaryEntryResponse,
@@ -40,20 +47,25 @@ from igwa_diary.models import (
     parse_fir_metadata_from_dict,
     ParaphraseRequest, ParaphraseData, ParaphraseResponse
 )
-from igwa_diary import get_diary_markdown, get_diary_html, get_diary_pdf, get_complete_case_diary_pdf
+from igwa_diary import get_diary_markdown, get_diary_html, get_diary_pdf
 from igwa_diary.generator import CaseDiaryGenerator
 from igwa_diary.storage import upload_pdf_to_blob
+from igwa_diary.formatters.pdf_formatter import PdfRenderError
 from igwa_diary.publisher import (
+    final_diary_pdf, render_case_pdf,
     publish_diary_pdf, publish_case_pdf, blob_pdf_filename, PdfPublishError, PdfUploadError,
     UPLOAD_RETRIES, PDF_CACHE_MAX_AGE,
 )
 from igwa_diary.llm_client import generate_progress_title, paraphrase_text, ParaphraseError
 from igwa_diary.database import (
     get_db,
+    case_access_filter,
     is_db_connected,
     build_case_document,
     create_case_diary_once,
     load_case_snapshot,
+    load_case_pdf_parts,
+    finalized_pdf_url,
     case_pdf_fingerprint,
     current_case_pdf_url,
     get_diary_from_mongodb,
@@ -63,8 +75,10 @@ from igwa_diary.database import (
     update_progress_entry_in_mongodb,
     lock_diary_in_mongodb,
     current_pdf_url,
-    generate_unique_evidence_id,
-    save_evidence_to_mongodb,
+    _case_write_lock,
+    get_or_create_diary_for_date,
+    reserve_evidence_numbers,
+    save_evidence_batch,
     list_evidence_for_case,
     get_evidence_by_id,
     get_evidence_by_url,
@@ -139,10 +153,10 @@ os.makedirs(EVIDENCE_DIR, exist_ok=True)
 
 def _pdf_cache_path(diary_id: str) -> str:
     """
-    Disk cache location of a diary PDF. The `.v2` suffix retires files cached before
-    the closure statement moved to the lock step.
+    Disk cache location of a diary PDF. The `.v3` suffix retires files cached before
+    Form 120A got its single renderer.
     """
-    return os.path.join(OUTPUT_DIR, f"{diary_id}.v2.pdf")
+    return os.path.join(OUTPUT_DIR, f"{diary_id}.v3.pdf")
 
 
 # Counts invalidations per diary, so a render started before a change is not cached after it.
@@ -191,7 +205,7 @@ def _retry_pdf_url(diary_id: str) -> str:
     return f"/python/api/diary/{diary_id}/sync-pdf"
 
 
-def _publish_pdfs(case_id: str, diary_id: str) -> Dict[str, Any]:
+def _publish_pdfs(case_id: str, diary_id: str, *, preserve_locked: bool = False) -> Dict[str, Any]:
     """
     Publishes the cumulative case PDF and the changed diary's own PDF, and returns the
     PDF response fields. Never raises: the change is already saved, and an error status
@@ -199,10 +213,14 @@ def _publish_pdfs(case_id: str, diary_id: str) -> Dict[str, Any]:
     """
     urls: Dict[str, Optional[str]] = {"case": None, "diary": None}
     errors: List[str] = []
-    for kind, publish, record_id in (("case", publish_case_pdf, case_id),
-                                     ("diary", publish_diary_pdf, diary_id)):
+    # The diary goes first, so the cumulative PDF can copy a newly locked diary's final pages.
+    for kind, publish, record_id in (("diary", publish_diary_pdf, diary_id),
+                                     ("case", publish_case_pdf, case_id)):
         try:
-            urls[kind] = publish(record_id)
+            if kind == "diary" and preserve_locked:
+                urls[kind] = publish(record_id, preserve_locked=True)
+            else:
+                urls[kind] = publish(record_id)
         except Exception as e:
             reason = str(e) if isinstance(e, PdfPublishError) else "The PDF could not be published."
             logger.warning(f"{kind} PDF not published for {kind} {record_id}: {reason}")
@@ -316,7 +334,14 @@ def _existing_diary_response(case_id: str, diary_doc: Dict[str, Any]) -> ApiResp
     """Answer to a repeated FIR: the case's latest diary; no diary or case data is written."""
     diary_id = str(diary_doc["_id"])
     case_doc = get_case_from_mongodb(case_id)
-    diary = build_case_diary_model_from_db(case_doc, diary_doc, get_entries_for_diary_from_mongodb(diary_id))
+    entries = get_entries_for_diary_from_mongodb(diary_id)
+    diary = build_case_diary_model_from_db(case_doc, diary_doc, entries)
+    try:
+        final_url = finalized_pdf_url(diary_doc, entries)
+        pdf_bytes = final_diary_pdf(final_url) if final_url else get_diary_pdf(diary)
+    except (PdfRenderError, PdfPublishError) as e:
+        logger.warning(f"PDF unavailable for diary {diary_id}: {e}")
+        pdf_bytes = None
     return ApiResponse(
         success=True,
         message=(
@@ -329,7 +354,7 @@ def _existing_diary_response(case_id: str, diary_doc: Dict[str, Any]) -> ApiResp
         diary_reused=True,
         case_diary=_diary_response(diary),
         markdown=get_diary_markdown(diary, include_checklist=True),
-        pdf_base64=base64.b64encode(get_diary_pdf(diary)).decode("ascii"),
+        pdf_base64=base64.b64encode(pdf_bytes).decode("ascii") if pdf_bytes else None,
         **_publish_pdfs(case_id, diary_id),
     )
 
@@ -369,7 +394,12 @@ async def process_fir_payload(payload: FIRPayload, authenticated_user: Authentic
         def _generate_diary():
             diary = generator.generate(meta, diary_number="01", use_bns_modern=True)
             md  = get_diary_markdown(diary, include_checklist=True)
-            pdf = get_diary_pdf(diary)
+            try:
+                pdf = get_diary_pdf(diary)
+            except PdfRenderError as e:
+                # The case is still saved; retry_pdf_url publishes the PDF later.
+                logger.error(f"Initial diary PDF failed: {e}")
+                pdf = None
             return diary, md, pdf
 
         diary, md_output, pdf_bytes = await asyncio.to_thread(_generate_diary)
@@ -388,15 +418,16 @@ async def process_fir_payload(payload: FIRPayload, authenticated_user: Authentic
 
         filename = blob_pdf_filename(diary.fir_number, diary_id)
 
-        # 1. Memory cache
-        GENERATED_PDFS[diary_id] = (pdf_bytes, filename)
+        if pdf_bytes:
+            # 1. Memory cache
+            GENERATED_PDFS[diary_id] = (pdf_bytes, filename)
 
-        # 2. Local disk cache
-        try:
-            with open(_pdf_cache_path(diary_id), "wb") as f:
-                f.write(pdf_bytes)
-        except Exception as e:
-            logger.warning(f"PDF disk write error: {e}")
+            # 2. Local disk cache
+            try:
+                with open(_pdf_cache_path(diary_id), "wb") as f:
+                    f.write(pdf_bytes)
+            except Exception as e:
+                logger.warning(f"PDF disk write error: {e}")
 
         # 3. Vercel Blob. No fallback to the microservice URL: without a Blob URL none is returned.
         if db_saved:
@@ -404,16 +435,18 @@ async def process_fir_payload(payload: FIRPayload, authenticated_user: Authentic
         else:
             url = None
             try:
-                url = await asyncio.to_thread(
-                    upload_pdf_to_blob, pdf_bytes, filename,
-                    retries=UPLOAD_RETRIES, cache_max_age=PDF_CACHE_MAX_AGE,
-                )
+                if pdf_bytes:
+                    url = await asyncio.to_thread(
+                        upload_pdf_to_blob, pdf_bytes, filename,
+                        retries=UPLOAD_RETRIES, cache_max_age=PDF_CACHE_MAX_AGE,
+                    )
             except Exception as ex:
                 logger.warning(f"Vercel Blob upload failed: {type(ex).__name__}")
             pdf = {
                 "pdf_download_url": url, "download_url": url, "diary_pdf_url": url,
                 "pdf_status": "current" if url else "failed",
-                "pdf_error": None if url else "Upload to Vercel Blob Storage failed.",
+                "pdf_error": None if url else (
+                    "Upload to Vercel Blob Storage failed." if pdf_bytes else "PDF generation failed."),
             }
 
         message = (
@@ -421,7 +454,8 @@ async def process_fir_payload(payload: FIRPayload, authenticated_user: Authentic
             if db_saved else "Case Diary generated (DB save skipped)."
         )
         if pdf["pdf_status"] == "failed":
-            message += " The PDF could not be uploaded to Blob Storage."
+            message += (" The PDF could not be generated." if pdf.get("pdf_error") == "PDF generation failed."
+                        else " The PDF could not be uploaded to Blob Storage.")
             if db_saved:
                 message += " Do not resubmit this request; call retry_pdf_url."
 
@@ -433,7 +467,7 @@ async def process_fir_payload(payload: FIRPayload, authenticated_user: Authentic
             db_saved=db_saved,
             case_diary=_diary_response(diary),
             markdown=md_output,
-            pdf_base64=base64.b64encode(pdf_bytes).decode("ascii"),
+            pdf_base64=base64.b64encode(pdf_bytes).decode("ascii") if pdf_bytes else None,
             **pdf,
         )
 
@@ -457,7 +491,7 @@ def download_pdf(diary_id: str, authenticated_user: AuthenticatedUser):
     """
     Retrieval order:
     1. In-memory cache (instant)
-    2. Disk cache  output/diaries/<diary_id>.v2.pdf
+    2. Disk cache  output/diaries/<diary_id>.v3.pdf
     3. MongoDB reconstruction on demand
     """
     diary_doc = _require_diary(diary_id, authenticated_user, detail="Case Diary PDF not found.")
@@ -479,27 +513,35 @@ def download_pdf(diary_id: str, authenticated_user: AuthenticatedUser):
         GENERATED_PDFS[diary_id] = (pdf_bytes, filename)
         return _pdf_response(pdf_bytes, filename)
 
-    # 3. DB reconstruction (always uses persisted entries, evidence, & lock signature)
+    # 3. A locked diary's published file, otherwise a render of the persisted content
     try:
-        if diary_doc:
-            case_doc = get_case_from_mongodb(diary_doc.get("caseId"))
-            if case_doc:
-                entries_docs = get_entries_for_diary_from_mongodb(diary_id)
+        case_doc = get_case_from_mongodb(diary_doc.get("caseId"))
+        if case_doc:
+            entries_docs = get_entries_for_diary_from_mongodb(diary_id)
+            final_url = finalized_pdf_url(diary_doc, entries_docs)
+            if final_url:
+                pdf_bytes = final_diary_pdf(final_url)
+                filename = f"case_diary_{diary_id}.pdf"
+            else:
                 diary = build_case_diary_model_from_db(case_doc, diary_doc, entries_docs)
                 pdf_bytes = get_diary_pdf(diary)
                 safe_fir = diary.fir_number.replace("/", "_").replace("[", "").replace("]", "").strip() or "01"
                 filename = f"case_diary_{diary.police_station}_{safe_fir}_{diary.diary_number}.pdf"
-                with _PDF_CACHE_LOCK:
-                    if _PDF_CACHE_GENERATION.get(diary_id, 0) == generation:
-                        GENERATED_PDFS[diary_id] = (pdf_bytes, filename)
-                        try:
-                            with open(disk_path, "wb") as f:
-                                f.write(pdf_bytes)
-                        except Exception:
-                            pass
-                return _pdf_response(pdf_bytes, filename)
+            with _PDF_CACHE_LOCK:
+                if _PDF_CACHE_GENERATION.get(diary_id, 0) == generation:
+                    GENERATED_PDFS[diary_id] = (pdf_bytes, filename)
+                    try:
+                        with open(disk_path, "wb") as f:
+                            f.write(pdf_bytes)
+                    except Exception:
+                        pass
+            return _pdf_response(pdf_bytes, filename)
     except Exception as e:
-        logger.error(f"DB PDF reconstruction error for {diary_id}: {e}")
+        logger.error(f"DB PDF reconstruction error for {diary_id}: {type(e).__name__}: {e}")
+        raise HTTPException(
+            status_code=503,
+            detail=f"The Case Diary PDF could not be produced. Retry with {_retry_pdf_url(diary_id)}.",
+        ) from None
 
     raise HTTPException(status_code=404, detail="Case Diary PDF not found.")
 
@@ -659,17 +701,14 @@ def get_complete_case_diary_pdf_endpoint(case_id: str, authenticated_user: Authe
     """Combines all chronological daily diaries for `case_id` into one official Form 120A PDF."""
     case_doc = _require_case(case_id, authenticated_user)
 
-    db = get_db()
-    diary_docs = list(db["case_diaries"].find({"caseId": str(case_id), "deletedAt": None}).sort("diaryNo", 1))
-    if not diary_docs:
+    if not get_db()["case_diaries"].find_one({"caseId": str(case_id), "deletedAt": None}):
         raise HTTPException(status_code=404, detail="No diaries found for this case.")
-
-    models = []
-    for d in diary_docs:
-        entries_docs = get_entries_for_diary_from_mongodb(str(d["_id"]))
-        models.append(build_case_diary_model_from_db(case_doc, d, entries_docs))
-
-    pdf_bytes = get_complete_case_diary_pdf(models)
+    try:
+        _, models, final_urls = load_case_pdf_parts(str(case_id))
+        pdf_bytes = render_case_pdf(models, final_urls)
+    except Exception as e:
+        logger.error(f"Complete diary PDF failed for case {case_id}: {type(e).__name__}: {e}")
+        raise HTTPException(status_code=503, detail="The complete Case Diary PDF could not be produced.") from None
     safe_fir = str(case_doc.get("firNumber", case_id)).replace("/", "_").strip()
     return _pdf_response(pdf_bytes, f"complete_case_diary_{safe_fir}.pdf")
 
@@ -956,88 +995,231 @@ def sync_diary_pdf(diary_id: str, authenticated_user: AuthenticatedUser):
 # Evidence Upload & Retrieval APIs
 # ==============================================================================
 
+# Swagger UI needs a binary format on array items to show file pickers. Exposing
+# categories as patterned strings gives each file an ordered, repeatable row.
+EvidenceUploadFile = Annotated[UploadFile, WithJsonSchema({"type": "string", "format": "binary"})]
+EvidenceCategoryInput = Annotated[EvidenceCategory, WithJsonSchema({
+    "type": "string",
+    "pattern": "^(" + "|".join(category.value for category in EvidenceCategory) + ")$",
+})]
+
+
 @router.post(
-    "/evidence/upload",
-    summary="Upload Evidence File (PDF, Image, Audio, Video, Document)"
+    "/{case_id}/evidence/upload",
+    summary="Upload Evidence and Update Case Diary PDFs",
+    openapi_extra={"requestBody": {"content": {"multipart/form-data": {
+        "encoding": {"evidence_category": {"style": "form", "explode": True}},
+    }}}},
+    dependencies=[
+        Depends(HTTPBearer(auto_error=False, scheme_name="EvidenceBearer")),
+        Depends(APIKeyCookie(name="accessToken", auto_error=False, scheme_name="EvidenceCookie")),
+    ],
+    responses={200: {"description": "Evidence saved and both diary PDFs published"},
+               401: {"description": "Invalid or missing authentication"},
+               403: {"description": "CSRF validation failed"},
+               404: {"description": "Case not found"},
+               409: {"description": "Evidence was already processed and deleted, or the diary changed"},
+               413: {"description": "Evidence file or batch exceeds upload limits"},
+               502: {"description": "Evidence saved. Use retry_pdf_url to publish the PDFs."},
+               503: {"description": "Evidence storage is unavailable"}},
 )
-async def upload_evidence(
+def upload_evidence(
     authenticated_user: AuthenticatedUser,
-    file: UploadFile = File(...),
-    case_id: str = Form(...),
-    diary_id: Optional[str] = Form(None),
-    entry_id: Optional[str] = Form(None),
-    user_id: Optional[str] = Form(None),
-    description: Optional[str] = Form(None),
+    case_id: str = Path(..., description="ID of the case receiving the evidence."),
+    files: list[EvidenceUploadFile] = File(..., description="Add one file item per upload."),
+    evidence_category: list[EvidenceCategoryInput] = Form(
+        ..., description="Add one category per file, in the same order. Values may repeat. "
+        "Use one of " + ", ".join(category.value for category in EvidenceCategory) + ".",
+    ),
+    description: Optional[str] = Form(None, max_length=MAX_DESCRIPTION_LENGTH),
 ):
+    """Upload one or more files with one matching category per file, in the same order.
+    Originals are stored privately and appended to the applicable
+    diary before publishing both PDFs. If publishing fails, use retry_pdf_url to recover.
     """
-    Uploads an evidence file, assigns a unique CASE-based Evidence ID (EVD-...),
-    stores it safely using the unique ID (never raw original filename), and
-    associates it with the case/diary/entry in MongoDB 'evidences'.
-    """
-    _require_case(case_id, authenticated_user)
-
-    if diary_id:
-        d_doc = _require_diary(diary_id, authenticated_user, case_id=case_id, detail="Diary not found.")
-        if d_doc.get("isLocked", False):
-            raise HTTPException(status_code=403, detail="Cannot attach evidence to a LOCKED diary.")
-
-    if entry_id:
-        _require_entry(entry_id, authenticated_user, case_id=case_id, diary_id=diary_id)
-
-    raw_bytes = await file.read()
-    if not raw_bytes:
-        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
-
-    orig_name = file.filename or "evidence_file"
-    ext = os.path.splitext(orig_name)[1].lower()
-    evidence_id = generate_unique_evidence_id(case_id)
-    stored_filename = f"{evidence_id}{ext}"
-
-    case_evd_dir = os.path.join(EVIDENCE_DIR, re.sub(r"[^a-zA-Z0-9_\-]", "_", case_id))
-    os.makedirs(case_evd_dir, exist_ok=True)
-    local_path = os.path.join(case_evd_dir, stored_filename)
-    with open(local_path, "wb") as f:
-        f.write(raw_bytes)
-
-    blob_url = None
+    if not ObjectId.is_valid(case_id):
+        raise HTTPException(404, "Case not found.")
     try:
-        blob_url = await asyncio.to_thread(upload_pdf_to_blob, raw_bytes, stored_filename, "evidence")
-    except Exception:
-        blob_url = None
+        case = get_db()["cases"].find_one({"_id": ObjectId(case_id), **case_access_filter(authenticated_user)})
+    except PyMongoError:
+        raise HTTPException(503, "Evidence storage is unavailable. Retry the same request.") from None
+    if not case:
+        raise HTTPException(404, "Case not found.")
+    case_id = str(case["_id"])
+    if not files or len(files) > MAX_FILES:
+        raise HTTPException(422, f"Upload between 1 and {MAX_FILES} evidence files.")
+    if len(files) != len(evidence_category):
+        raise HTTPException(422, "Provide exactly one evidence_category per file, in the same order.")
+    description = (description or "").strip()
+    if description.lower() == "null":
+        description = ""
+    validated = []
+    remaining = MAX_BATCH_SIZE
+    for index, (upload, category) in enumerate(zip(files, evidence_category)):
+        try:
+            file = validate_evidence_file(upload, category, remaining)
+        except HTTPException as exc:
+            raise HTTPException(exc.status_code, f"files[{index}]: {exc.detail}") from None
+        remaining -= file["sizeBytes"]
+        validated.append(file)
 
-    rel_url = f"/python/api/evidence/{evidence_id}/file"
-    base = _get_base_url()
-    final_url = blob_url or (f"{base}{rel_url}" if base else rel_url)
+    categories = {file["category"] for file in validated}
+    # Keep matching prior uploads, including mixed batches from the previous API.
+    batch_category = next(iter(categories)) if len(categories) == 1 else None
+    content = [batch_category, description, None, None, [
+        [file["originalFilename"], file["sha256"]] for file in validated
+    ]]
+    fingerprint = hashlib.sha256(json.dumps(content, ensure_ascii=False).encode("utf-8")).hexdigest()
+    batch_key = hashlib.sha256(json.dumps(["content", fingerprint]).encode("utf-8")).hexdigest()
+    batch_query = {"caseId": case_id, "uploadedById": authenticated_user, "uploadBatchKey": batch_key}
 
-    evd_doc = save_evidence_to_mongodb(
-        case_id=case_id,
-        evidence_id=evidence_id,
-        stored_filename=stored_filename,
-        original_filename=orig_name,
-        mime_type=file.content_type or "application/octet-stream",
-        size_bytes=len(raw_bytes),
-        url=final_url,
-        local_path=local_path,
-        diary_id=diary_id,
-        entry_id=entry_id,
-        uploaded_by=authenticated_user,
-        description=description,
-    )
-    return {
-        "success": True,
-        "evidence_id": evidence_id,
-        "id": str(evd_doc["_id"]),
+    with _case_write_lock(case_id):
+        try:
+            records = list(get_db()["evidences"].find(batch_query).sort("evidenceNo", 1))
+        except PyMongoError:
+            raise HTTPException(503, "Evidence storage is unavailable. Retry the same request.") from None
+        new_upload = not records
+        if records:
+            if any(record.get("deletedAt") is not None for record in records):
+                raise HTTPException(409, "This evidence upload has already been processed.")
+            target = get_diary_from_mongodb(records[0]["diaryId"])
+            if not target:
+                raise HTTPException(404, "The diary for this evidence upload is unavailable.")
+        else:
+            base = _get_base_url()
+            parsed = urllib.parse.urlsplit(base)
+            secure_origin = parsed.scheme == "https" or (
+                parsed.scheme == "http" and parsed.hostname in {"localhost", "127.0.0.1", "::1"}
+            )
+            if (not secure_origin or not parsed.hostname or parsed.username
+                    or parsed.password or parsed.query or parsed.fragment):
+                raise HTTPException(503, "Configure BASE_URL for permanent authenticated evidence links.")
+            fir_number = str(case.get("firNumber") or "").strip()
+            if not fir_number:
+                raise HTTPException(422, "The case does not have an FIR number.")
+            target, records = _store_evidence_upload(
+                case_id, fir_number, authenticated_user, description, validated, base,
+                batch_key,
+            )
+
+    selected_diary_id = str(target["_id"])
+    if new_upload:
+        _invalidate_diary_pdf_cache(selected_diary_id)
+    pdf = _publish_pdfs(case_id, selected_diary_id, preserve_locked=True)
+    failed = bool(pdf.get("pdf_error"))
+    if failed:
+        pdf.update(pdf_status="failed", pdf_download_url=None, download_url=None, diary_pdf_url=None)
+    missing_paragraphs = {
+        str(row["_id"]): int(row["paraNumber"].strip("()"))
+        for row in get_entries_for_diary_from_mongodb(selected_diary_id)
+        if str(row.get("paraNumber") or "").strip("()").isdigit()
+    } if any("paragraphNo" not in record for record in records) else {}
+    items = [
+        {"evidence_id": record["evidenceId"], "category": record["category"],
+         "evidence_category": record.get("evidenceCategory", record["category"]),
+         "paragraph_no": record.get("paragraphNo", missing_paragraphs.get(record.get("entryId"))),
+         "file_name": record["originalFilename"], "description": record["description"],
+         "id": str(record["_id"]), "url": record["url"], "file_url": record["url"]}
+        for record in records
+    ]
+    response = {
+        "success": not failed,
+        "message": ("Evidence saved. Use retry_pdf_url to complete PDF publication."
+                    if failed else "Evidence uploaded successfully"),
         "case_id": case_id,
-        "diary_id": diary_id,
-        "entry_id": entry_id,
-        "stored_filename": stored_filename,
-        "original_filename": orig_name,
-        "category": evd_doc["category"],
-        "mime_type": evd_doc["mimeType"],
-        "size_bytes": evd_doc["sizeBytes"],
-        "url": final_url,
-        "uploaded_at": evd_doc["uploadedAt"].isoformat(),
+        "diary_id": selected_diary_id,
+        "diary_number": str(target["diaryNo"]).zfill(2),
+        "diary_no": int(target["diaryNo"]),
+        "diary_date": target["diaryDate"],
+        "total_uploaded": len(records),
+        "evidences": items,
+        "total_evidence_uploaded": len(records),
+        "evidence": items,
+        **pdf,
     }
+    if len(records) == 1:
+        record = records[0]
+        response.update(
+            evidence_id=record["evidenceId"], id=str(record["_id"]), entry_id=record["entryId"],
+            stored_filename=record["storedFilename"], original_filename=record["originalFilename"],
+            category=record["category"], mime_type=record["mimeType"], size_bytes=record["sizeBytes"],
+            url=record["url"], uploaded_at=record["uploadedAt"].replace(tzinfo=datetime.timezone.utc).isoformat(),
+        )
+    return JSONResponse(status_code=502, content=response) if failed else response
+
+
+def _store_evidence_upload(case_id, fir_number, user_id, description, files, base, batch_key):
+    stored_paths = []
+    records = []
+    cleanup = True
+    try:
+        next_no = reserve_evidence_numbers(case_id, len(files))
+        folder = os.path.join(EVIDENCE_DIR, case_id)
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+        for offset, file in enumerate(files):
+            oid = ObjectId()
+            stored_name = f"{oid}.{file['extension']}"
+            path = os.path.join(folder, stored_name)
+            with open(path, "xb") as original:
+                stored_paths.append(path)
+                shutil.copyfileobj(file["source"], original)
+                original.flush()
+                os.fsync(original.fileno())
+            if file["preview"] is not None:
+                preview_path = path + ".preview.png"
+                with open(preview_path, "xb") as preview:
+                    stored_paths.append(preview_path)
+                    preview.write(file["preview"])
+                    preview.flush()
+                    os.fsync(preview.fileno())
+            evidence_no = next_no + offset
+            now = datetime.datetime.now(datetime.timezone.utc)
+            now = now.replace(microsecond=now.microsecond // 1000 * 1000)
+            file_url = f"{base}/python/api/evidence/{oid}/file"
+            records.append({
+                "_id": oid, "caseId": case_id, "firNumber": fir_number,
+                "evidenceNo": evidence_no, "evidenceId": f"{fir_number}-EVE-{evidence_no:02d}",
+                "category": file["category"], "evidenceCategory": file["category"],
+                "description": description, "status": "stored",
+                "originalFilename": file["originalFilename"], "storedFilename": stored_name,
+                "originalFileName": file["originalFilename"], "fileSize": file["sizeBytes"],
+                "mimeType": file["mimeType"], "sizeBytes": file["sizeBytes"], "sha256": file["sha256"],
+                "localPath": path, "storageKey": f"{case_id}/{stored_name}", "url": file_url, "fileUrl": file_url,
+                "uploadedById": user_id, "uploadedBy": user_id, "createdAt": now, "updatedAt": now,
+                "uploadedAt": now, "deletedAt": None, "uploadBatchKey": batch_key,
+                "uploadBatchIndex": offset,
+            })
+
+        local_time = records[0]["uploadedAt"].astimezone(
+            datetime.timezone(datetime.timedelta(hours=5, minutes=30)),
+        )
+        day = local_time.strftime("%d/%m/%y")
+        target, _ = get_or_create_diary_for_date(case_id, day, user_id=user_id)
+        try:
+            save_evidence_batch(records, target)
+        except PyMongoError as exc:
+            if exc.has_error_label("UnknownTransactionCommitResult"):
+                cleanup = False
+            raise
+        cleanup = False
+        return target, records
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from None
+    except (OSError, PyMongoError) as exc:
+        logger.warning("Could not save evidence batch (%s)", type(exc).__name__)
+        raise HTTPException(503, "Evidence storage is unavailable. Retry the same request.") from None
+    finally:
+        if cleanup:
+            for path in reversed(stored_paths):
+                try:
+                    os.unlink(path)
+                except OSError:
+                    logger.warning("Could not remove a staged evidence file.")
+
+
+def _evidence_metadata(doc):
+    private = {"localPath", "uploadBatchKey", "uploadBatchIndex", "uploadFingerprint"}
+    return _serialize_doc({key: value for key, value in doc.items() if key not in private})
 
 
 @router.get(
@@ -1059,7 +1241,7 @@ def get_case_evidence_list(
         "success": True,
         "case_id": case_id,
         "count": len(docs),
-        "evidence": [_serialize_doc(d) for d in docs],
+        "evidence": [_evidence_metadata(d) for d in docs],
     }
 
 
@@ -1072,41 +1254,40 @@ def get_evidence_details_by_url(authenticated_user: AuthenticatedUser, url: str 
     doc = get_evidence_by_url(url)
     if not doc or not get_case_from_mongodb(doc.get("caseId"), user_id=authenticated_user):
         raise HTTPException(status_code=404, detail="Evidence not found for the given URL.")
-    return {"success": True, "evidence": _serialize_doc(doc)}
+    return {"success": True, "evidence": _evidence_metadata(doc)}
 
 
 @router.get(
-    "/evidence/{evidence_id}",
-    summary="Get Individual Evidence Details by ID"
-)
-def get_evidence_details(evidence_id: str, authenticated_user: AuthenticatedUser):
-    """Retrieves metadata for a single evidence item by `evidenceId` or MongoDB `_id`."""
-    doc = get_evidence_by_id(evidence_id)
-    if not doc or not get_case_from_mongodb(doc.get("caseId"), user_id=authenticated_user):
-        raise HTTPException(status_code=404, detail="Evidence not found.")
-    return {"success": True, "evidence": _serialize_doc(doc)}
-
-
-@router.get(
-    "/evidence/{evidence_id}/file",
+    "/evidence/{evidence_id:path}/file",
     summary="Download / Stream Evidence File"
 )
-def download_evidence_file(evidence_id: str, authenticated_user: AuthenticatedUser):
+def download_evidence_file(evidence_id: str, authenticated_user: AuthenticatedUser, case_id: Optional[str] = Query(None)):
     """Streams the stored evidence file from local disk."""
-    doc = get_evidence_by_id(evidence_id)
-    if not doc or not get_case_from_mongodb(doc.get("caseId"), user_id=authenticated_user):
+    doc = get_evidence_by_id(evidence_id, case_id=case_id, user_id=authenticated_user)
+    if not doc:
         raise HTTPException(status_code=404, detail="Evidence not found.")
     local_path = doc.get("localPath")
     if not local_path or not os.path.exists(local_path):
         raise HTTPException(status_code=404, detail="Evidence file not found on disk.")
-    with open(local_path, "rb") as f:
-        data = f.read()
-    fname = urllib.parse.quote(doc.get("originalFilename") or doc.get("storedFilename") or "evidence")
-    return Response(
-        content=data,
-        media_type=doc.get("mimeType") or "application/octet-stream",
-        headers={"Content-Disposition": f"inline; filename*=UTF-8''{fname}"}
+    mime = doc.get("mimeType") or "application/octet-stream"
+    disposition = "inline" if mime == "application/pdf" or mime.startswith(("video/", "audio/", "image/")) else "attachment"
+    return FileResponse(
+        local_path, media_type=mime, content_disposition_type=disposition,
+        filename=doc.get("originalFilename") or doc.get("storedFilename") or "evidence",
+        headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"},
     )
+
+
+@router.get(
+    "/evidence/{evidence_id:path}",
+    summary="Get Individual Evidence Details by ID"
+)
+def get_evidence_details(evidence_id: str, authenticated_user: AuthenticatedUser, case_id: Optional[str] = Query(None)):
+    """Retrieves metadata for a single evidence item by `evidenceId` or MongoDB `_id`."""
+    doc = get_evidence_by_id(evidence_id, case_id=case_id, user_id=authenticated_user)
+    if not doc:
+        raise HTTPException(status_code=404, detail="Evidence not found.")
+    return {"success": True, "evidence": _evidence_metadata(doc)}
 
 
 # ==============================================================================

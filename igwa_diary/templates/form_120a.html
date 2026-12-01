@@ -309,12 +309,18 @@
         </thead>
         <tbody>
             {% for entry in diary.entries %}
+            {% set uploaded = entry.evidence_refs[0] if entry.evidence_refs and entry.evidence_refs[0].uploadedEvidence else none %}
             <tr>
                 <td class="td-left">
+                    {% if uploaded %}
+                    <span class="action-tag">साक्ष्य</span>
+                    <div class="date-val">{{ uploaded.uploadDate or entry.date }}</div>
+                    <div class="time-val">{{ uploaded.uploadTime or entry.time or '' }}</div>
+                    {% else %}
                     {% if loop.first and entry.date %}
                     <div class="date-label">दिनांक</div>
                     <div class="date-val">{{ entry.date }}</div>
-                    {% elif entry.date and (loop.index0 > 0 and diary.entries[loop.index0 - 1].date != entry.date) %}
+                    {% elif entry.date and loop.index0 > 0 and diary.entries[loop.index0 - 1].date != entry.date %}
                     <div class="date-val">{{ entry.date }}</div>
                     {% endif %}
                     {% if entry.time %}
@@ -325,10 +331,13 @@
                     {% elif entry.action_location %}
                     <span class="action-tag">{{ entry.action_location }}</span>
                     {% endif %}
+                    {% endif %}
                 </td>
                 <td class="td-right">
                     <div class="para-number">{{ entry.para_number }}</div>
+                    {% if not uploaded or not uploaded.photoStatement %}
                     <div class="para-body">{{ entry.content }}</div>
+                    {% endif %}
                     {% if entry.images %}
                     <div class="evidence-gallery evidence-container">
                         {% for img in entry.images %}
@@ -339,11 +348,28 @@
                     </div>
                     {% endif %}
                     {% if entry.evidence_refs %}
+                    {% if entry.evidence_refs[0].uploadedEvidence %}
+                    {% for ref in entry.evidence_refs %}
+                    {% if ref.preview %}
+                    <div class="evidence-container">
+                        <div class="evidence-image-box">
+                            <img src="{{ ref.preview }}" alt="संलग्न साक्ष्य" class="evidence-img" />
+                        </div>
+                    </div>
+                    {% endif %}
+                    <div>साक्ष्य संख्या: <a href="{{ ref.url }}">{{ ref.evidenceId }}</a></div>
+                    {% if ref.photoStatement %}<div class="para-body">{{ ref.photoStatement }}</div>{% endif %}
+                    <div>प्रकार: {{ ref.typeLabel }}</div>
+                    <div>मूल फ़ाइल का नाम: {{ ref.filename }}</div>
+                    {% if ref.description %}<div class="para-body">{{ ref.description }}</div>{% endif %}
+                    {% endfor %}
+                    {% else %}
                     <div class="evidence-refs">
                         {% for ref in entry.evidence_refs %}
                         <div>संलग्न साक्ष्य [{{ ref.type or 'दस्तावेज' }}]: {{ ref.evidenceId or '' }} — {{ ref.filename or ref.url }}</div>
                         {% endfor %}
                     </div>
+                    {% endif %}
                     {% endif %}
                     {% if loop.last %}
                     <div class="submission-block">

@@ -155,6 +155,20 @@ def upload_pdf_to_blob(
     return blob_url
 
 
+def download_blob(url: str, timeout: int = 15, retries: int = 2) -> Optional[bytes]:
+    """Returns the content of one of our blobs, or None if it cannot be read. Never raises."""
+    if not is_blob_url(url):
+        return None
+    headers = {}
+    token = get_blob_token()
+    # Only private stores need the token; public blobs are fetched without it.
+    if token and ".private.blob." in (urllib.parse.urlparse(url).hostname or ""):
+        headers["authorization"] = f"Bearer {token}"
+    request = urllib.request.Request(url, headers=headers, method="GET")
+    _, raw = _send_with_retries(request, timeout, retries, "download")
+    return raw
+
+
 def delete_blob(url: str, timeout: int = 5, retries: int = 1) -> bool:
     """
     Deletes one blob by its URL. Returns True if it is gone, False otherwise.

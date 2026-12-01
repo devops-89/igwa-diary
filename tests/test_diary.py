@@ -124,7 +124,7 @@ class TestDynamicCaseDiary(IsolatedDiaryTest):
         self.assertIn("नगर", html)
         self.assertIn("सारण", html)
         self.assertIn("675/25", html)
-        self.assertNotIn("............", html)
+        self.assertIn("विशेष रिपोर्ट.....................", html)  # dotted blank, as in the reference form
 
     def test_subsequent_diary_02_generation(self):
         """Test Case Diary 02 generation with 'पूर्ववत' and reference to Diary 01."""
@@ -256,31 +256,6 @@ class TestDynamicCaseDiary(IsolatedDiaryTest):
         diary1_id = data["diary_id"]
 
         try:
-            # 2. Upload Evidence (image + pdf)
-            evd_img = client.post(
-                "/python/api/evidence/upload",
-                data={"case_id": case_id, "diary_id": diary1_id, "description": "Scene photo"},
-                files={"file": ("scene.png", b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR", "image/png")},
-            )
-            self.assertEqual(evd_img.status_code, 200)
-            evd_img_id = evd_img.json()["evidence_id"]
-            self.assertTrue(evd_img_id.startswith("EVD-"))
-
-            evd_pdf = client.post(
-                "/python/api/evidence/upload",
-                data={"case_id": case_id, "diary_id": diary1_id, "description": "Report PDF"},
-                files={"file": ("report.pdf", b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n", "application/pdf")},
-            )
-            self.assertEqual(evd_pdf.status_code, 200)
-            evd_pdf_id = evd_pdf.json()["evidence_id"]
-
-            # Verify Evidence List, Get by ID, Get by URL
-            evd_list = client.get(f"/python/api/case/{case_id}/evidence")
-            self.assertEqual(evd_list.status_code, 200)
-            self.assertEqual(evd_list.json()["count"], 2)
-            self.assertEqual(client.get(f"/python/api/evidence/{evd_img_id}").status_code, 200)
-            self.assertEqual(client.get("/python/api/evidence/by-url", params={"url": evd_img.json()["url"]}).status_code, 200)
-
             # TEST 1 & 2: Day 01 consolidation — adding progress on Day 01 date must consolidate into (02), not create Diary 02 or (04)
             d1_before = client.get(f"/python/api/diary/{diary1_id}").json()
             self.assertEqual(len(d1_before["entries"]), 2)
@@ -293,9 +268,38 @@ class TestDynamicCaseDiary(IsolatedDiaryTest):
             self.assertEqual(len(d1_after["entries"]), 2)
             self.assertIn("अतिरिक्त अवलोकन", d1_after["entries"][1]["content"])
 
+            # Upload real image and PDF fixtures after the Day 01 progress check.
+            from io import BytesIO
+            from PIL import Image
+            image = BytesIO()
+            Image.new("RGB", (100, 60), "green").save(image, "PNG")
+            evd_img = client.post(
+                f"/python/api/{case_id}/evidence/upload",
+                data={"description": "Scene photo", "evidence_category": "PHOTOGRAPH"},
+                files={"files": ("scene.png", image.getvalue(), "image/png")},
+            )
+            self.assertEqual(evd_img.status_code, 200)
+            evd_img_id = evd_img.json()["evidence_id"]
+            self.assertEqual(evd_img_id, "TEST-118/21-EVE-01")
+
+            evd_pdf = client.post(
+                f"/python/api/{case_id}/evidence/upload",
+                data={"description": "Report PDF", "evidence_category": "PDF_REPORT"},
+                files={"files": ("report.pdf", client.get(f"/python/api/download-pdf/{diary1_id}").content, "application/pdf")},
+            )
+            self.assertEqual(evd_pdf.status_code, 200)
+            self.assertEqual(evd_pdf.json()["evidence_id"], "TEST-118/21-EVE-02")
+
+            # Verify Evidence List, Get by ID, Get by URL
+            evd_list = client.get(f"/python/api/case/{case_id}/evidence")
+            self.assertEqual(evd_list.status_code, 200)
+            self.assertEqual(evd_list.json()["count"], 2)
+            self.assertEqual(client.get(f"/python/api/evidence/{evd_img_id}").status_code, 200)
+            self.assertEqual(client.get("/python/api/evidence/by-url", params={"url": evd_img.json()["url"]}).status_code, 200)
+
             self.assertEqual(client.post(f"/python/api/diary/{diary1_id}/lock", json={}).status_code, 200)
 
-            # TEST 3: Add multiple activities — creates ONE Diary 02 with continuous para numbering from (04)
+            # TEST 3: Add multiple activities — creates one Diary 02 with continuous paragraph numbering
             prog1 = client.post(f"/python/api/case/{case_id}/progress", json={
                 "progress": "काण्ड के अनुसंधान हेतु थाना से प्रस्थान किया। कसबा पेट्रोल पंप पहुँचा और CCTV फुटेज की खोजबीन की गई।",
             })
@@ -513,8 +517,7 @@ class TestDynamicCaseDiary(IsolatedDiaryTest):
         self.assertNotIn("संपर्क/संलिप्तता पाई गई है", para2)
 
         html = get_diary_html(diary)
-        self.assertIn("width: 17%", html)
-        self.assertIn("filler-row", html)
+        self.assertIn("width: 112.4pt", html)  # 19.5% investigation date column
         self.assertIn("white-space: pre-wrap", html)
 
 

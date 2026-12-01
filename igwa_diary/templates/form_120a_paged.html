@@ -1,0 +1,442 @@
+<!DOCTYPE html>
+<html lang="hi">
+<head>
+<meta charset="UTF-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data: http: https:; font-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+{# The script replaces this title only after every page is laid out; the renderer rejects any other title. #}
+<title>IGWA-RENDER-PENDING</title>
+<style>
+{{ font_css }}
+
+/* Bihar Police Form 120A. All geometry is in points, measured from the approved reference diary. */
+@page { size: A4 portrait; margin: 0; }
+* {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+}
+html, body { background: #fff; color: #000; }
+body {
+    font-family: "IGWA Latin", "IGWA Devanagari", sans-serif;
+    font-size: 11pt;
+    font-weight: 400;
+    line-height: 15.4pt;
+    text-rendering: geometricPrecision;
+}
+#source { position: absolute; left: -2000pt; top: 0; width: 595pt; visibility: hidden; }
+.page { position: relative; width: 594.9pt; height: 841pt; overflow: hidden; break-after: page; }
+.page:last-child { break-after: auto; }
+.frame { position: absolute; left: 0; top: 0; width: 594.9pt; height: 841pt; }
+
+/* Header: independent of the two body columns */
+.header {
+    position: absolute;
+    left: 15.3pt;
+    top: 0;
+    width: 571.2pt;
+    padding-top: 14.4pt;
+    font-size: 12pt;
+    line-height: 16.8pt;
+    overflow-wrap: anywhere;
+}
+.hrow { display: flex; align-items: baseline; }
+.hrow > div { min-width: 0; white-space: pre-wrap; }
+.hrow + .hrow { margin-top: 10pt; }
+/* Case details: both right-hand lines share one column, which widens leftwards for a long value. */
+.hgrid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(243.8pt, max-content); align-items: baseline; margin-top: 10pt; }
+.hgrid > div { min-width: 0; white-space: pre-wrap; }
+.h-form { flex: 0 0 311pt; }
+.h-supplement { flex: 1 1 0; }
+.h-ah { flex: 0 0 180.7pt; }
+.h-rule { flex: 0 0 97.7pt; }
+.h-diary { flex: 1 1 0; }
+.h-left { padding-right: 6pt; }
+.h-right { max-width: 300pt; }
+.unit { display: inline-block; max-width: 100%; }
+
+/* Column headings */
+.col-head { position: absolute; font-size: 9pt; line-height: 12.2pt; overflow: hidden; }
+.col-head.left { left: 15.3pt; width: 105pt; }
+.col-head.right { left: 122.3pt; width: 464.2pt; text-align: center; }
+
+/* Body: fixed 19.5% / 80.5% columns that content can never widen */
+.body { position: absolute; left: 9.9pt; width: 576.6pt; }
+/* A label hangs beside its paragraph; it delays later text only where two labels would collide. */
+.row { position: relative; width: 576.6pt; padding-top: 10pt; }
+.row.top { padding-top: 0; }
+.cell-left, .cell-right { min-width: 0; overflow: hidden; overflow-wrap: anywhere; }
+.cell-left { position: absolute; left: 0; width: 112.4pt; padding: 0 3.4pt 0 5.4pt; }
+.cell-right { width: 464.2pt; margin-left: 112.4pt; padding: 0 7.5pt 0 4.1pt; }
+
+.left-item { white-space: pre-wrap; }
+.left-item + .left-item { margin-top: 9.3pt; }
+.left-item.date-label { padding-left: 19pt; }
+.left-item.date-value { padding-left: 11pt; }
+.left-item.tight { margin-top: 0; }
+
+.para-number { text-align: center; padding-bottom: 9.6pt; }
+.para-body { white-space: pre-wrap; }
+.evidence-group + .para-body, .para-body + .para-body { padding-top: 4pt; }
+.row.top > .cell-right > .para-body:first-child,
+.row.top > .cell-right > .evidence-group:first-child { padding-top: 2pt; }
+
+/* Evidence only: nothing here may restyle the diary itself */
+.evidence-group { max-width: 100%; min-width: 0; }
+.para-body + .evidence-group, .evidence-group + .evidence-group { padding-top: 6pt; }
+.para-number + .evidence-group.evidence-gallery { padding-top: 2pt; }
+.evidence-image { display: block; margin: 0 auto 6pt auto; max-width: 100%; object-fit: contain; }
+.evidence-details { max-width: 100%; white-space: pre-wrap; overflow-wrap: anywhere; }
+.evidence-meta { font-size: 9pt; line-height: 12.6pt; }
+.evidence-details a { color: #00e; text-decoration: underline; }
+
+/* Submission and signature: right side of the investigation column, text centred */
+.submission-block { padding-top: 9pt; }
+.submission-inner { width: 150pt; margin-left: auto; margin-right: 46pt; text-align: center; line-height: 16.6pt; overflow-wrap: anywhere; }
+.sub-word { margin-bottom: 5pt; }
+.signature-img { display: block; max-width: 140px; max-height: 48px; object-fit: contain; margin: 0 auto 4px auto; }
+</style>
+</head>
+<body>
+<div id="pages"></div>
+
+<div id="source">
+{% for diary in diaries %}
+<section class="diary">
+    <div class="header">
+        <div class="hrow">
+            <div class="h-form">अनुसूची 47, प्रपत्र संख्या 120 अ</div>
+            <div class="h-supplement">{{ diary.supplement_label or '' }}</div>
+        </div>
+        <div class="hrow">
+            <div class="h-ah">आ०ह० प्रपत्र संख्या 30 अ</div>
+            <div class="h-rule">(नियम-164)</div>
+            <div class="h-diary"><span class="unit">केस-दैनिक सं0 {{ diary.diary_number }}</span>   <span class="unit">.................... विशेष रिपोर्ट{% if diary.special_case_no %} {{ diary.special_case_no }}{% endif %}.....................</span></div>
+        </div>
+        <div class="hgrid">
+            <div class="h-left"><span class="unit">थाना- {{ diary.police_station }}</span>   <span class="unit">जिला- {{ diary.district }}</span></div>
+            <div class="h-right"><span class="unit">प्रथम इत्तिला रिपोर्ट सं -{{ diary.fir_number }}</span> <span class="unit">तिथि -{{ diary.fir_date }}</span></div>
+            <div class="h-left">घटना की तिथि और स्थान -{{ diary.incident_date or 'पूर्ववत' }}, {{ diary.incident_place or 'पूर्ववत' }}</div>
+            <div class="h-right">धारा -{{ diary.acts_and_sections }}</div>
+        </div>
+    </div>
+
+    {% for entry in diary.entries %}
+    {% set uploaded = entry.evidence_refs[0] if entry.evidence_refs and entry.evidence_refs[0].uploadedEvidence else none %}
+    <article class="entry">
+        <div class="entry-left">
+            {% if uploaded %}
+            <div class="left-item">साक्ष्य</div>
+            <div class="left-item tight">{{ uploaded.uploadDate or entry.date or '' }}</div>
+            <div class="left-item tight">{{ uploaded.uploadTime or entry.time or '' }}</div>
+            {% else %}
+            {% if loop.first and entry.date %}
+            <div class="left-item date-label">दिनांक</div>
+            <div class="left-item date-value">{{ entry.date }}</div>
+            {% elif entry.date and loop.index0 > 0 and diary.entries[loop.index0 - 1].date != entry.date %}
+            <div class="left-item date-value">{{ entry.date }}</div>
+            {% endif %}
+            {% if entry.time %}
+            <div class="left-item">{{ entry.time }}</div>
+            {% endif %}
+            {% if entry.title or entry.action_location %}
+            <div class="left-item action-tag">{{ entry.title or entry.action_location }}</div>
+            {% endif %}
+            {% endif %}
+        </div>
+        <div class="entry-right">
+            <div class="block para-number" data-kind="lead">{{ entry.para_number }}</div>
+            {# A short evidence statement stays with its evidence number; any other text may continue across pages. #}
+            {% set inline_statement = uploaded and not uploaded.preview and entry.content|length <= 600 %}
+            {% set repeats_statement = uploaded and uploaded.photoStatement and entry.content|trim == uploaded.photoStatement %}
+            {% if entry.content and not inline_statement and not repeats_statement %}
+            <div class="block para-body" data-kind="text">{{ entry.content }}</div>
+            {% endif %}
+            {% for img in entry.images or [] %}
+            <div class="block evidence-group evidence-gallery" data-kind="figure"><img class="evidence-image" src="{{ img|image_source }}" alt="संलग्न साक्ष्य"></div>
+            {% endfor %}
+            {% if uploaded %}
+            {% for ref in entry.evidence_refs %}
+            <div class="block evidence-group" data-kind="{{ 'figure' if ref.preview else 'keep' }}">
+                {% if ref.preview %}
+                <img class="evidence-image" src="{{ ref.preview }}" alt="संलग्न साक्ष्य">
+                {% elif inline_statement and loop.first %}
+                <div class="evidence-details">{{ entry.content }}</div>
+                {% endif %}
+                <div class="evidence-details">साक्ष्य संख्या: <a href="{{ ref.url }}">{{ ref.evidenceId }}</a></div>
+                {% if ref.photoStatement %}
+                <div class="evidence-details">{{ ref.photoStatement }}</div>
+                {% endif %}
+                <div class="evidence-details evidence-meta">प्रकार: {{ ref.typeLabel }}</div>
+                <div class="evidence-details evidence-meta">मूल फ़ाइल का नाम: {{ ref.filename }}</div>
+            </div>
+            {% if ref.description %}
+            <div class="block para-body" data-kind="text">{{ ref.description }}</div>
+            {% endif %}
+            {% endfor %}
+            {% else %}
+            {% for ref in entry.evidence_refs or [] %}
+            <div class="block evidence-group" data-kind="keep">
+                <div class="evidence-details">संलग्न साक्ष्य [{{ ref.type or 'दस्तावेज' }}]: {% if ref.url and ref.url.startswith(('http://', 'https://')) %}<a href="{{ ref.url }}">{{ ref.evidenceId or ref.filename or 'लिंक' }}</a>{% else %}{{ ref.evidenceId or '' }}{% endif %}{% if ref.filename %} — {{ ref.filename }}{% endif %}</div>
+            </div>
+            {% endfor %}
+            {% endif %}
+            {% if loop.last %}
+            <div class="block submission-block" data-kind="keep">
+                <div class="submission-inner">
+                    <div class="sub-word">समर्पित</div>
+                    {% if diary.locking_signature %}
+                    {% set sig_data = diary.locking_signature.base64 if diary.locking_signature is mapping and diary.locking_signature.base64 else (diary.locking_signature.signatureUrl if diary.locking_signature is mapping and diary.locking_signature.signatureUrl else (diary.locking_signature if diary.locking_signature is string else '')) %}
+                    {% if sig_data %}
+                    <img src="{{ sig_data }}" alt="हस्ताक्षर" class="signature-img">
+                    {% endif %}
+                    {% endif %}
+                    {% if diary.investigating_officer_name and diary.investigating_officer_name != '[अनुसंधानकर्ता]' %}
+                    <div>({{ diary.investigating_officer_name }})</div>
+                    {% endif %}
+                    <div>{{ diary.submission_date or diary.diary_date or diary.fir_date }}</div>
+                    <div>{{ diary.investigating_officer_rank or 'पु०अ०नि०' }}</div>
+                    <div>{{ diary.police_station }} थाना</div>
+                </div>
+            </div>
+            {% endif %}
+        </div>
+    </article>
+    {% endfor %}
+</section>
+{% endfor %}
+</div>
+
+<script>
+(async function () {
+    "use strict";
+    const PX = 96 / 72;                      // CSS pixels per point
+    const TABLE = { left: 9.9, divider: 122.3, right: 586.5, top: 113, headHeight: 46.9, bottom: 838.5 };
+    const BOTTOM_PADDING = 4;                // points kept clear above the bottom border
+    const MIN_FIT = 0.8;                     // an image may shrink to this share of its full-page size
+    const LABEL_GAP = 9.3;                   // points between two left-column labels
+    const SVG = "http://www.w3.org/2000/svg";
+    const pages = document.getElementById("pages");
+
+    function element(tag, className, text) {
+        const node = document.createElement(tag);
+        if (className) node.className = className;
+        if (text !== undefined) node.textContent = text;
+        return node;
+    }
+
+    function drawFrame(page, top) {
+        const svg = document.createElementNS(SVG, "svg");
+        svg.setAttribute("class", "frame");
+        svg.setAttribute("viewBox", "0 0 594.9 841");
+        const headBottom = top + TABLE.headHeight;
+        const lines = [
+            ...[top, headBottom, TABLE.bottom].map(y => [TABLE.left, y, TABLE.right, y]),
+            ...[TABLE.left, TABLE.divider, TABLE.right].map(x => [x, top, x, TABLE.bottom]),
+        ];
+        for (const [x1, y1, x2, y2] of lines) {
+            const line = document.createElementNS(SVG, "line");
+            Object.entries({ x1, y1, x2, y2, stroke: "#000", "stroke-width": 0.5, "stroke-linecap": "square" })
+                .forEach(([name, value]) => line.setAttribute(name, value));
+            svg.appendChild(line);
+        }
+        page.appendChild(svg);
+    }
+
+    function newPage(headerSource) {
+        const page = element("div", "page");
+        pages.appendChild(page);
+        const header = headerSource.cloneNode(true);
+        page.appendChild(header);
+        const headerBottom = () => (header.getBoundingClientRect().bottom - page.getBoundingClientRect().top) / PX;
+        // Unusually long case details wrap inside the header; the text shrinks only if the header gets very tall.
+        for (let size = 11.5; headerBottom() > 230 && size >= 8; size -= 0.5) {
+            header.style.fontSize = size + "pt";
+            header.style.lineHeight = size * 1.4 + "pt";
+        }
+        if (headerBottom() > 320) throw new Error("header too long");
+        const top = Math.max(TABLE.top, Math.ceil(headerBottom() + 6));
+        drawFrame(page, top);
+
+        const left = element("div", "col-head left");
+        for (const text of ["किस तिथि को (समय सहित)", "कार्रवाई की गई और किन-किन", "स्थान पर जाकर देखा गया"]) {
+            left.appendChild(element("div", "", text));
+        }
+        left.style.top = top - 0.4 + "pt";
+        const right = element("div", "col-head right", "अन्वेषण का अभिलेख");
+        right.style.top = top + 22 + "pt";
+        const body = element("div", "body");
+        body.style.top = top + TABLE.headHeight + "pt";
+        body.style.height = TABLE.bottom - top - TABLE.headHeight + "pt";
+        page.append(left, right, body);
+        return body;
+    }
+
+    let reserve = 0;                          // height held back so the signature stays with its content
+    const limit = body => body.getBoundingClientRect().bottom - BOTTOM_PADDING * PX - reserve;
+    // The newest paragraph and its left-column label must both end above the bottom border.
+    const fits = body => !body.lastElementChild || Array.from(body.lastElementChild.children)
+        .every(cell => !cell.childElementCount || cell.getBoundingClientRect().bottom <= limit(body) + 0.5);
+
+    // Puts a label level with the first line below its paragraph number, clear of the previous label.
+    function placeLabel(row, number) {
+        const label = row.firstChild;
+        if (!label.childElementCount) return;
+        const top = () => number.getBoundingClientRect().bottom;
+        const earlier = Array.from(row.parentNode.querySelectorAll(":scope > .row > .cell-left"))
+            .filter(other => other !== label && other.childElementCount)
+            .map(other => other.getBoundingClientRect().bottom);
+        const overlap = Math.max(-Infinity, ...earlier) + LABEL_GAP * PX - top();
+        if (overlap > 0) row.style.paddingTop = parseFloat(getComputedStyle(row).paddingTop) + overlap + "px";
+        label.style.top = top() - row.getBoundingClientRect().top + "px";
+    }
+
+    // Scales an image to the space left, never stretching or cropping it.
+    function sizeFigure(figure, body, cell) {
+        const image = figure.querySelector("img.evidence-image");
+        const { naturalWidth: width, naturalHeight: height } = image;
+        image.style.width = "0px";
+        image.style.height = "0px";
+        const maxWidth = figure.clientWidth;
+        const available = limit(body) - cell.getBoundingClientRect().bottom;
+        const lead = cell.querySelector(":scope > .para-number");
+        const fullPage = limit(body) - body.getBoundingClientRect().top
+            - (lead ? lead.getBoundingClientRect().height : 0) - figure.getBoundingClientRect().height - 1;
+        const full = Math.min(maxWidth / width, fullPage / height, 1);
+        const here = Math.min(maxWidth / width, (available - 1) / height, 1);
+        const scale = here >= full * MIN_FIT ? here : full;
+        image.style.width = width * scale + "px";
+        image.style.height = height * scale + "px";
+    }
+
+    // Keeps as much text as fits in `block` and returns the remainder, or null if nothing useful fits.
+    function splitText(block, body, minimumLines, pageIsEmpty) {
+        const full = block.textContent;
+        const prefixOf = (parts, count) => parts.slice(0, count).join("").replace(/\s+$/, "");
+        const longest = parts => {
+            let low = 0, high = parts.length - 1;
+            while (low < high) {
+                const middle = Math.ceil((low + high) / 2);
+                block.textContent = prefixOf(parts, middle);
+                if (fits(body)) low = middle; else high = middle - 1;
+            }
+            return prefixOf(parts, low);
+        };
+        let prefix = longest(full.match(/\s*\S+\s*|\s+/g) || [full]);
+        if (!prefix && pageIsEmpty) {   // one unbroken string longer than a page
+            prefix = longest(Array.from(new Intl.Segmenter("hi").segment(full), part => part.segment));
+        }
+        block.textContent = prefix;
+        const lineHeight = parseFloat(getComputedStyle(block).lineHeight);
+        if (!prefix || !fits(body) || (!pageIsEmpty && block.clientHeight < lineHeight * minimumLines - 1)) {
+            block.textContent = full;
+            return null;
+        }
+        let rest = full.slice(prefix.length);
+        const blankLines = /^(?:[^\S\n]*\n)+/;
+        rest = blankLines.test(rest) ? rest.replace(blankLines, "") : rest.replace(/^\s+/, "");
+        if ((prefix + rest).replace(/\s/g, "") !== full.replace(/\s/g, "")) throw new Error("text lost while paginating");
+        return rest;
+    }
+
+    function layoutDiary(diary) {
+        const header = diary.querySelector(".header");
+        let body = newPage(header);
+        for (const entry of diary.querySelectorAll(":scope > .entry")) {
+            const label = entry.querySelector(".entry-left");
+            const queue = Array.from(entry.querySelector(".entry-right").children, node => node.cloneNode(true));
+            let row, cell;
+            const openRow = withLabel => {
+                row = element("div", body.children.length ? "row" : "row top");
+                const left = element("div", "cell-left");
+                if (withLabel) left.append(...Array.from(label.children, node => node.cloneNode(true)));
+                cell = element("div", "cell-right");
+                row.append(left, cell);
+                body.appendChild(row);
+            };
+            openRow(true);
+            let labelled = true;
+            while (queue.length) {
+                const block = queue.shift();
+                const kind = block.dataset.kind;
+                reserve = 0;
+                if (kind !== "lead" && queue.length && queue[0].classList.contains("submission-block")) {
+                    const signature = queue[0].cloneNode(true);
+                    cell.appendChild(signature);
+                    reserve = signature.getBoundingClientRect().height;
+                    signature.remove();
+                }
+                cell.appendChild(block);
+                if (kind === "lead" && labelled) placeLabel(row, block);
+                if (kind === "figure") sizeFigure(block, body, cell);
+                if (fits(body)) continue;
+
+                const onlyNumber = Array.from(cell.children).every(node => node === block || node.dataset.kind === "lead");
+                const pageIsEmpty = body.children.length === 1 && onlyNumber;
+                if (pageIsEmpty && kind !== "text" && reserve) {
+                    reserve = 0;      // a whole page cannot hold both: the signature follows on the next page
+                    if (fits(body)) continue;
+                }
+                if (kind === "text") {
+                    const rest = splitText(block, body, onlyNumber ? 2 : 1, pageIsEmpty);
+                    if (rest !== null) {
+                        if (rest.trim()) {
+                            const next = block.cloneNode(false);
+                            next.textContent = rest;
+                            queue.unshift(next);
+                        }
+                        if (queue.length) {
+                            body = newPage(header);
+                            openRow(false);
+                            labelled = false;
+                        }
+                        continue;
+                    }
+                }
+                block.remove();
+                if (pageIsEmpty) throw new Error("content does not fit on one page");
+                if (onlyNumber && labelled) {
+                    // Never leave a paragraph number alone: move it with its label and content.
+                    queue.unshift(...cell.children, block);
+                    row.remove();
+                    if (!body.children.length) throw new Error("content does not fit on one page");
+                    body = newPage(header);
+                    openRow(true);
+                } else {
+                    queue.unshift(block);
+                    body = newPage(header);
+                    openRow(false);
+                    labelled = false;
+                }
+            }
+        }
+    }
+
+    try {
+        const faces = Array.from(document.fonts);
+        await Promise.all(faces.map(face => face.load()));
+        await document.fonts.ready;
+        if (!faces.length || faces.some(face => face.status !== "loaded")) throw new Error("font loading failed");
+        // The load event covers every image. img.decode() is not used: it may never settle in headless printing.
+        if (document.readyState !== "complete") {
+            await new Promise(resolve => window.addEventListener("load", resolve, { once: true }));
+        }
+        if (Array.from(document.images).some(image => !image.complete || !image.naturalWidth)) {
+            throw new Error("an image could not be loaded");
+        }
+        const source = document.getElementById("source");
+        source.querySelectorAll(":scope > .diary").forEach(layoutDiary);
+        source.remove();
+        if (Array.from(pages.querySelectorAll(".body")).some(body => !body.textContent.trim() && !body.querySelector("img"))) {
+            throw new Error("blank page produced");
+        }
+        document.title = "IGWA Form 120A | pages=" + pages.children.length;
+    } catch (error) {
+        document.body.textContent = "";
+        document.title = "IGWA-RENDER-ERROR " + String(error && error.message || "unknown").replace(/[^\x20-\x7e]/g, "");
+    }
+})();
+</script>
+</body>
+</html>

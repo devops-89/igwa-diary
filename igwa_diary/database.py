@@ -7,6 +7,7 @@ Strictly conforms to NestJS Mongoose Entities:
 """
 
 import os
+import base64
 import re
 import logging
 import datetime
@@ -24,6 +25,7 @@ from pymongo import MongoClient
 
 from igwa_diary.models import FIRMetadata, CaseDiary, CaseDiaryEntry, DIARY_CLOSING_STATEMENT
 from igwa_diary.storage import is_blob_url
+from igwa_diary.evidence import EvidenceCategory, EVIDENCE_STATEMENTS, EVIDENCE_TYPE_LABELS, photo_preview
 
 logger = logging.getLogger("igwa_diary.database")
 
@@ -31,6 +33,8 @@ logger = logging.getLogger("igwa_diary.database")
 DEFAULT_MONGO_URI = "mongodb+srv://hello_guju:Hello_123@cluster0.fxwizqn.mongodb.net/Igwa"
 DEFAULT_DB_NAME = "Igwa"
 DEFAULT_USER_ID = "6aec365be5ba87fba1199c6b"  # Default Investigating Officer ID in DB
+LOCK_DEFAULT_OFFICER_NAME = "अनुसंधानकर्ता"
+LOCK_DEFAULT_OFFICER_RANK = "पु०अ०नि०"
 
 _client: Optional[MongoClient] = None
 
@@ -100,35 +104,26 @@ class DIARY_ENTRY_CATEGORY:
     EVIDENCE = "EVIDENCE"
 
 
-class EvidenceCategory:
-    PHOTOGRAPH = "PHOTOGRAPH"
-    PDF_REPORT = "PDF_REPORT"
-    DOCUMENT = "DOCUMENT"
-    VIDEO = "VIDEO"
-    AUDIO = "AUDIO"
-    OTHER = "OTHER"
-
-
 def get_evidence_category_from_filename(filename: str, mimetype: Optional[str] = None) -> str:
     """Exact logic from NestJS entity to determine evidence file type."""
     ext = (filename.split('.')[-1].lower() if '.' in filename else '')
     
     if ext in ['jpg', 'jpeg', 'png', 'webp', 'gif', 'bmp', 'tiff', 'svg'] or (mimetype and mimetype.startswith('image/')):
-        return EvidenceCategory.PHOTOGRAPH
+        return EvidenceCategory.PHOTOGRAPH.value
 
     if ext == 'pdf' or mimetype == 'application/pdf':
-        return EvidenceCategory.PDF_REPORT
+        return EvidenceCategory.PDF_REPORT.value
 
     if ext in ['mp4', 'mov', 'avi', 'mkv', 'webm', '3gp', 'flv', 'wmv'] or (mimetype and mimetype.startswith('video/')):
-        return EvidenceCategory.VIDEO
+        return EvidenceCategory.VIDEO.value
 
     if ext in ['mp3', 'wav', 'aac', 'ogg', 'm4a', 'flac', 'amr', 'wma'] or (mimetype and mimetype.startswith('audio/')):
-        return EvidenceCategory.AUDIO
+        return EvidenceCategory.AUDIO.value
 
     if ext in ['doc', 'docx', 'txt', 'rtf', 'odt', 'xls', 'xlsx', 'csv', 'ppt', 'pptx']:
-        return EvidenceCategory.DOCUMENT
+        return EvidenceCategory.DOCUMENT.value
 
-    return EvidenceCategory.OTHER
+    return EvidenceCategory.OTHER.value
 
 
 def normalize_case_type(val: Any) -> str:
@@ -1049,7 +1044,7 @@ def add_progress_entry_to_mongodb(
     for eid in (evidence_ids or []):
         if eid and eid not in seen_ids:
             seen_ids.add(eid)
-            evd = get_evidence_by_id(eid)
+            evd = get_evidence_by_id(eid, case_id=case_id)
             if evd:
                 unique_evd_ids.append(eid)
                 resolved_urls.append({
@@ -1060,15 +1055,13 @@ def add_progress_entry_to_mongodb(
                 })
                 # Link evidence to this diary/entry if not already linked
                 db["evidences"].update_one(
-                    {"_id": evd["_id"]},
+                    {"_id": evd["_id"], "evidenceNo": {"$exists": False}},
                     {"$set": {"diaryId": target_diary_id, "updatedAt": now}}
                 )
 
-    # DAY 01 CONSOLIDATION RULE:
-    # Day 01 must maintain its 3-paragraph structure: (01) Opening, (02) कांड दैनिकी अवलोकन,
-    # and (03) Daily Closure, which is appended only when the diary is locked.
-    # Additional observations added to Day 01 while OPEN are consolidated into paragraph (02).
-    if int(diary_doc.get("diaryNo", 1)) == 1:
+    # Day 01 consolidates progress into its overview until the first evidence row.
+    # Subsequent progress follows that row to preserve investigation order.
+    if int(diary_doc.get("diaryNo", 1)) == 1 and not any(e.get("evidenceUpload") for e in existing_entries):
         para2_entry = next(
             (e for e in existing_entries if e.get("paraNumber") == "(02)" or e.get("entryNumber") == 2),
             None
@@ -1222,6 +1215,8 @@ def update_progress_entry_in_mongodb(
     entry = entries_coll.find_one({"_id": oid, "deletedAt": None})
     if not entry:
         raise ValueError("Progress entry not found.")
+    if entry.get("evidenceUpload"):
+        raise PermissionError("Evidence upload entries cannot be edited as progress.")
 
     diary_doc = get_diary_from_mongodb(entry.get("caseDiaryId"))
     if diary_doc and diary_doc.get("isLocked", False):
@@ -1315,8 +1310,8 @@ def lock_diary_in_mongodb(
 
     sig_obj = {
         "officerId": locker_id,
-        "officerName": officer_name or "अनुसंधानकर्ता",
-        "officerRank": officer_rank or "पु०अ०नि०",
+        "officerName": officer_name or LOCK_DEFAULT_OFFICER_NAME,
+        "officerRank": officer_rank or LOCK_DEFAULT_OFFICER_RANK,
         "signatureData": signature_data or "",
         "signedAt": now,
         "remarks": remarks or "",
@@ -1477,6 +1472,19 @@ def current_pdf_url(diary: Dict[str, Any], entries: List[Dict[str, Any]]) -> Opt
     return url if untouched else None
 
 
+def finalized_pdf_url(diary: Dict[str, Any], entries: List[Dict[str, Any]]) -> Optional[str]:
+    """
+    The published PDF of a locked diary. That file is final: it is served and copied,
+    never rendered again. None if the diary is open or its final PDF is not published yet.
+    """
+    if not diary.get("isLocked", False):
+        return None
+    if "contentRevision" in diary or "pdfRevision" in diary:
+        return current_pdf_url(diary, entries)
+    url = diary.get("pdfUrl")  # locked before revisions existed: keep the original as it is
+    return url if is_blob_url(url) else None
+
+
 def save_published_pdf(diary: Dict[str, Any], url: str) -> bool:
     """
     Stores `url` as the PDF of the revision held by the `diary` snapshot. Returns False,
@@ -1515,6 +1523,12 @@ def load_case_snapshot(case_id: str) -> Tuple[Dict[str, Any], List[CaseDiary]]:
     Reads (case, diary models in diary-number order) consistently. Read errors propagate,
     so the cumulative PDF is never rendered with a diary or entry silently missing.
     """
+    case, models, _ = load_case_pdf_parts(case_id)
+    return case, models
+
+
+def load_case_pdf_parts(case_id: str) -> Tuple[Dict[str, Any], List[CaseDiary], List[Optional[str]]]:
+    """load_case_snapshot plus, for each diary, the URL of its final PDF if it has one."""
     db = get_db()
     with _case_write_lock(case_id):
         case = db["cases"].find_one({"_id": ObjectId(case_id)})
@@ -1526,14 +1540,15 @@ def load_case_snapshot(case_id: str) -> Tuple[Dict[str, Any], List[CaseDiary]]:
         )
         if not diaries:
             raise ValueError("No diaries found for this case.")
-        models = [
-            build_case_diary_model_from_db(case, d, list(
+        models, final_urls = [], []
+        for d in diaries:
+            entries = list(
                 db["case_diary_entries"]
                 .find({"caseDiaryId": str(d["_id"]), "deletedAt": None}).sort("entryNumber", 1)
-            ))
-            for d in diaries
-        ]
-    return case, models
+            )
+            models.append(build_case_diary_model_from_db(case, d, entries))
+            final_urls.append(finalized_pdf_url(d, entries))
+    return case, models, final_urls
 
 
 def case_pdf_fingerprint(models: List[CaseDiary]) -> str:
@@ -1574,64 +1589,109 @@ def forget_superseded_case_pdf(case_oid: ObjectId, url: str) -> None:
 # Evidence Management ('evidences' collection)
 # ==============================================================================
 
-def generate_unique_evidence_id(case_id: str, date_dt: Optional[datetime.datetime] = None) -> str:
-    """
-    Generates a unique, meaningful evidence identifier:
-    EVD-{CASE_SHORT}-{YYYYMMDD}-{SEQ:04d}
-    """
+def reserve_evidence_numbers(case_id: str, count: int) -> int:
+    """Reserve a permanent range in the case document, even if the upload later fails."""
     db = get_db()
-    dt = date_dt or datetime.datetime.utcnow()
-    date_part = dt.strftime("%Y%m%d")
-    case_short = re.sub(r"[^A-Za-z0-9]", "", str(case_id))[-6:].upper() or "CASE"
-    count = db["evidences"].count_documents({"caseId": str(case_id)}) + 1
-    candidate = f"EVD-{case_short}-{date_part}-{count:04d}"
-    while db["evidences"].find_one({"evidenceId": candidate}):
-        count += 1
-        candidate = f"EVD-{case_short}-{date_part}-{count:04d}"
-    return candidate
+    evidences = db["evidences"]
+    evidences.create_index(
+        [("caseId", 1), ("evidenceNo", 1)], unique=True,
+        partialFilterExpression={"evidenceNo": {"$exists": True}},
+        name="case_evidence_number",
+    )
+    cases = db["cases"].with_options(write_concern=pymongo.write_concern.WriteConcern("majority"))
+    query = {"_id": ObjectId(case_id), "deletedAt": None}
+    case = cases.find_one(query, {"evidenceSequence": 1})
+    if not case:
+        raise ValueError("Case not found.")
+    if case.get("evidenceSequence") is None:
+        previous = list(evidences.find({"caseId": case_id}, {"evidenceId": 1, "evidenceNo": 1}))
+        high_water_mark = len(previous)
+        for item in previous:
+            number = item.get("evidenceNo")
+            if not isinstance(number, int):
+                legacy = re.fullmatch(r"(?:EVD-[A-Za-z0-9]+-\d{8}-|.+-EVE-)(\d+)",
+                                      str(item.get("evidenceId") or ""), re.IGNORECASE)
+                number = int(legacy[1]) if legacy else 0
+            high_water_mark = max(high_water_mark, number)
+        cases.update_one(query, {"$max": {"evidenceSequence": high_water_mark}})
+    case = cases.find_one_and_update(
+        query, {"$inc": {"evidenceSequence": count}},
+        return_document=pymongo.ReturnDocument.AFTER,
+    )
+    if not case:
+        raise ValueError("Case not found.")
+    return case["evidenceSequence"] - count + 1
 
 
-def save_evidence_to_mongodb(
-    case_id: str,
-    evidence_id: str,
-    stored_filename: str,
-    original_filename: str,
-    mime_type: str,
-    size_bytes: int,
-    url: str,
-    local_path: str,
-    diary_id: Optional[str] = None,
-    entry_id: Optional[str] = None,
-    uploaded_by: Optional[str] = None,
-    description: Optional[str] = None,
-) -> Dict[str, Any]:
-    """Persists an evidence record in 'evidences' collection."""
+def save_evidence_batch(records: List[Dict[str, Any]], diary: Dict[str, Any]) -> None:
+    """Commit the original-file records, chronological entries and PDF revision together."""
     db = get_db()
-    now = datetime.datetime.utcnow()
-    category = get_evidence_category_from_filename(original_filename, mime_type)
+    db["evidences"].create_index(
+        [("caseId", 1), ("uploadedById", 1), ("uploadBatchKey", 1), ("uploadBatchIndex", 1)],
+        unique=True, partialFilterExpression={"uploadBatchIndex": {"$exists": True}},
+        name="case_evidence_upload_batch",
+    )
+    diary_id = str(diary["_id"])
+    case_id = records[0]["caseId"]
+    entries = db["case_diary_entries"]
+    existing = list(entries.find({"caseDiaryId": diary_id, "deletedAt": None}).sort("entryNumber", 1))
+    closure = existing[-1] if existing and is_closing_entry(existing[-1]) else None
+    next_entry = max((int(e.get("entryNumber", 0)) for e in existing), default=0) + 1
+    next_para = get_next_para_number_for_case(case_id, diary_id)
+    if closure:
+        next_entry = int(closure["entryNumber"])
+        next_para = _parse_para_int(closure.get("paraNumber")) or next_para
 
-    doc: Dict[str, Any] = {
-        "_id": ObjectId(),
-        "evidenceId": evidence_id,
-        "caseId": str(case_id),
-        "diaryId": str(diary_id) if diary_id else None,
-        "entryId": str(entry_id) if entry_id else None,
-        "storedFilename": stored_filename,
-        "originalFilename": original_filename,
-        "mimeType": mime_type,
-        "category": category,
-        "sizeBytes": int(size_bytes),
-        "url": url,
-        "localPath": local_path,
-        "description": description or "",
-        "uploadedById": uploaded_by or DEFAULT_USER_ID,
-        "uploadedAt": now,
-        "createdAt": now,
-        "updatedAt": now,
-        "deletedAt": None,
-    }
-    db["evidences"].insert_one(doc)
-    return doc
+    new_entries = []
+    for offset, record in enumerate(records):
+        text = EVIDENCE_STATEMENTS[record["category"]]
+        now = record["createdAt"]
+        uploaded_at = now.astimezone(datetime.timezone(datetime.timedelta(hours=5, minutes=30)))
+        oid = ObjectId()
+        record["entryId"] = str(oid)
+        record["diaryId"] = diary_id
+        record["paragraphNo"] = next_para + offset
+        new_entries.append({
+            "_id": oid, "caseId": case_id, "caseDiaryId": diary_id, "caseDiary": diary["_id"],
+            "entryNumber": next_entry + offset, "paraNumber": format_para_number(record["paragraphNo"]),
+            "title": "साक्ष्य", "actionLocation": "साक्ष्य",
+            "activityDate": uploaded_at.strftime("%d/%m/%y"),
+            "activityTime": uploaded_at.strftime("%H:%M:%S"),
+            "entryText": {"en": text, "hi": text, "org": text},
+            "category": DIARY_ENTRY_CATEGORY.EVIDENCE, "evidenceUpload": True,
+            "evidenceIds": [str(record["_id"])],
+            "supportedUrls": [{
+                "evidenceId": record["evidenceId"], "url": record["url"], "type": record["category"],
+                "filename": record["originalFilename"], "description": record["description"],
+            }],
+            "createdById": record["uploadedById"], "updatedById": None,
+            "history": [{"action": "CREATED", "timestamp": now, "userId": record["uploadedById"],
+                         "description": text}],
+            "createdAt": now, "updatedAt": now, "deletedAt": None, "__v": 0,
+        })
+
+    def commit(session):
+        saved = db["case_diaries"].update_one(
+            {"_id": diary["_id"], "isLocked": {"$ne": True}, "deletedAt": None,
+             "contentRevision": diary.get("contentRevision")},
+            {"$inc": {"contentRevision": 1}, "$set": {"updatedAt": records[-1]["createdAt"]}},
+            session=session,
+        )
+        if not saved.matched_count:
+            raise ValueError("The selected diary changed. Retry the evidence request.")
+        if closure:
+            entries.update_one(
+                {"_id": closure["_id"]},
+                {"$set": {"entryNumber": next_entry + len(records),
+                          "paraNumber": format_para_number(next_para + len(records)),
+                          "updatedAt": records[-1]["createdAt"]}},
+                session=session,
+            )
+        db["evidences"].insert_many(records, session=session)
+        entries.insert_many(new_entries, session=session)
+
+    with db.client.start_session() as session:
+        session.with_transaction(commit, write_concern=pymongo.write_concern.WriteConcern("majority"))
 
 
 def list_evidence_for_case(
@@ -1645,16 +1705,28 @@ def list_evidence_for_case(
     if diary_id:
         query["diaryId"] = str(diary_id)
     if category:
-        query["category"] = str(category).upper()
+        category_pattern = re.compile(rf"^{re.escape(str(category))}$", re.IGNORECASE)
+        query["$or"] = [{"evidenceCategory": category_pattern}, {"category": category_pattern}]
     return list(db["evidences"].find(query).sort("uploadedAt", 1))
 
 
-def get_evidence_by_id(evidence_identifier: str, *, case_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+def get_evidence_by_id(evidence_identifier: str, *, case_id: Optional[str] = None,
+                       user_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
     """Finds evidence by either custom evidenceId (EVD-...) or MongoDB ObjectId."""
     db = get_db()
     query = {"deletedAt": None}
     if case_id is not None:
         query["caseId"] = str(case_id)
+    if user_id is not None:
+        if ObjectId.is_valid(evidence_identifier):
+            doc = db["evidences"].find_one({"_id": ObjectId(evidence_identifier), **query})
+            if doc and get_case_from_mongodb(doc["caseId"], user_id=user_id):
+                return doc
+        matches = [
+            doc for doc in db["evidences"].find({"evidenceId": str(evidence_identifier), **query})
+            if get_case_from_mongodb(doc["caseId"], user_id=user_id)
+        ]
+        return matches[0] if len(matches) == 1 else None
     doc = db["evidences"].find_one({"evidenceId": str(evidence_identifier), **query})
     if doc:
         return doc
@@ -1716,6 +1788,29 @@ def get_chat_history_from_mongodb(
 # Consistent DB -> CaseDiary Model Builder (JSON & PDF Parity)
 # ==============================================================================
 
+def _legacy_photo_source(case_id: str, url: str) -> str:
+    """
+    A photograph linked by older entries may sit behind an authenticated evidence URL,
+    which the PDF renderer cannot open. If this case holds the file, embed a display
+    preview read from private storage; otherwise keep the URL.
+    """
+    record = get_db()["evidences"].find_one({"caseId": case_id, "url": url, "deletedAt": None})
+    path = (record or {}).get("localPath")
+    if not path:
+        return url
+    try:
+        if os.path.isfile(path + ".preview.png"):
+            with open(path + ".preview.png", "rb") as stored:
+                preview = stored.read()
+        else:
+            with open(path, "rb") as original:
+                preview = photo_preview(original.read(), os.path.splitext(path)[1].lower().lstrip("."))
+    except Exception as e:
+        logger.warning(f"Stored photograph could not be prepared for the PDF: {type(e).__name__}")
+        return url
+    return "data:image/png;base64," + base64.b64encode(preview).decode("ascii")
+
+
 def build_case_diary_model_from_db(
     case_doc: Dict[str, Any],
     diary_doc: Dict[str, Any],
@@ -1746,11 +1841,32 @@ def build_case_diary_model_from_db(
                 continue
             item_type = str(item.get("type", "")).upper()
             url = item.get("url", "")
-            if item_type == EvidenceCategory.PHOTOGRAPH or (
+            if e.get("evidenceUpload"):
+                uploaded_at = e.get("createdAt")
+                if isinstance(uploaded_at, datetime.datetime):
+                    if uploaded_at.tzinfo is None:
+                        uploaded_at = uploaded_at.replace(tzinfo=datetime.timezone.utc)
+                    uploaded_at = uploaded_at.astimezone(datetime.timezone(datetime.timedelta(hours=5, minutes=30)))
+                else:
+                    uploaded_at = None
+                ref = {**item, "uploadedEvidence": True, "typeLabel": EVIDENCE_TYPE_LABELS.get(item_type, item_type),
+                       "uploadDate": uploaded_at.strftime("%d/%m/%Y") if uploaded_at else e.get("activityDate"),
+                       "uploadTime": uploaded_at.strftime("%H:%M") if uploaded_at else e.get("activityTime")}
+                if item_type == EvidenceCategory.PHOTOGRAPH:
+                    ref["photoStatement"] = EVIDENCE_STATEMENTS[EvidenceCategory.PHOTOGRAPH]
+                    evidence = get_evidence_by_id((e.get("evidenceIds") or [""])[0], case_id=str(case_doc["_id"]))
+                    if not evidence or not evidence.get("localPath"):
+                        raise ValueError("Stored evidence preview is missing.")
+                    with open(evidence["localPath"] + ".preview.png", "rb") as preview:
+                        ref["preview"] = "data:image/png;base64," + base64.b64encode(preview.read()).decode("ascii")
+                refs.append(ref)
+            elif item_type == EvidenceCategory.PHOTOGRAPH or (
                 url and any(url.lower().endswith(ext) for ext in [".png", ".jpg", ".jpeg", ".webp", ".gif"])
             ):
-                if url and url not in imgs:
-                    imgs.append(url)
+                if url:
+                    source = _legacy_photo_source(str(case_doc["_id"]), url)
+                    if source not in imgs:
+                        imgs.append(source)
             else:
                 refs.append(item)
 
@@ -1776,6 +1892,15 @@ def build_case_diary_model_from_db(
     if isinstance(sig, dict) and isinstance(sig.get("signedAt"), datetime.datetime):
         sig = {**sig, "signedAt": sig["signedAt"].isoformat()}
 
+    # Placeholders stored when a lock request named no officer must not hide the case's own officer.
+    signed = sig if isinstance(sig, dict) else {}
+    signed_name = signed.get("officerName")
+    signed_rank = signed.get("officerRank")
+    if signed_name == LOCK_DEFAULT_OFFICER_NAME:
+        signed_name = None
+        if signed_rank == LOCK_DEFAULT_OFFICER_RANK:
+            signed_rank = None
+
     return CaseDiary(
         diary_number=diary_no_str,
         supplement_label=diary_doc.get("supplementLabel") or None,
@@ -1789,8 +1914,8 @@ def build_case_diary_model_from_db(
         incident_place=meta.place_of_occurrence if meta else None,
         special_case_no=diary_doc.get("specialReport") or (meta.special_case_no if meta else None),
         vs_name=meta.vs_name if meta else "बिहार सरकार",
-        investigating_officer_name=(sig.get("officerName") if isinstance(sig, dict) and sig.get("officerName") else None) or (meta.investigating_officer_name if meta else ""),
-        investigating_officer_rank=(sig.get("officerRank") if isinstance(sig, dict) and sig.get("officerRank") else None) or (meta.investigating_officer_rank if meta else "पु०अ०नि०"),
+        investigating_officer_name=signed_name or (meta.investigating_officer_name if meta else ""),
+        investigating_officer_rank=signed_rank or (meta.investigating_officer_rank if meta else LOCK_DEFAULT_OFFICER_RANK),
         submission_date=diary_date,
         diary_date=diary_date,
         is_locked=bool(diary_doc.get("isLocked", False)),

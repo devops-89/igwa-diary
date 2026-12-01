@@ -1,24 +1,84 @@
 """
 HTML Formatter for Case Diary.
 Renders official Schedule 47 Form 120A layout using Jinja2 templates.
+
+The HTML is self-contained: fonts are embedded, and the page script lays the
+diary out into A4 pages, so rendering depends on nothing outside this package.
 """
 
+import base64
+import io
 import os
+from functools import lru_cache
 from typing import List
+
 from jinja2 import Environment, FileSystemLoader
+from markupsafe import Markup
+from PIL import Image, ImageOps
+
 from igwa_diary.models import CaseDiary
 
-TEMPLATE_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "templates")
+PACKAGE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TEMPLATE_DIR = os.path.join(PACKAGE_DIR, "templates")
+FONT_DIR = os.path.join(PACKAGE_DIR, "assets", "fonts")
+TEMPLATE_NAME = "form_120a_paged.html"
+
+# Latin text uses Roboto, as in the reference diary; Devanagari falls through to Noto Sans.
+_FONT_FACES = [
+    ("IGWA Latin", "Roboto-Regular.ttf", 400, "normal"),
+    ("IGWA Latin", "Roboto-Bold.ttf", 700, "normal"),
+    ("IGWA Latin", "Roboto-Italic.ttf", 400, "italic"),
+    ("IGWA Latin", "Roboto-BoldItalic.ttf", 700, "italic"),
+    ("IGWA Devanagari", "NotoSansDevanagari-Regular.ttf", 400, "normal"),
+    ("IGWA Devanagari", "NotoSansDevanagari-Bold.ttf", 700, "normal"),
+]
+
+
+@lru_cache(maxsize=1)
+def _font_css() -> Markup:
+    rules = []
+    for family, filename, weight, style in _FONT_FACES:
+        with open(os.path.join(FONT_DIR, filename), "rb") as font:
+            data = base64.b64encode(font.read()).decode("ascii")
+        rules.append(
+            f'@font-face {{ font-family: "{family}"; font-weight: {weight}; font-style: {style}; '
+            f'src: url(data:font/ttf;base64,{data}) format("truetype"); }}'
+        )
+    return Markup("\n".join(rules))
+
+
+def _image_source(value: str) -> str:
+    """
+    Turns a local image file into an embedded preview; the file itself is not changed.
+    Data and web URLs are returned as they are. Anything that cannot be loaded makes
+    the PDF renderer report a failure.
+    """
+    if value.startswith(("data:", "http://", "https://")) or not os.path.isfile(value):
+        return value
+    try:
+        with Image.open(value) as original:
+            preview = ImageOps.exif_transpose(original)
+            preview.thumbnail((1600, 1600))
+            out = io.BytesIO()
+            preview.convert("RGBA").save(out, "PNG")
+    except (OSError, ValueError):
+        return ""
+    return "data:image/png;base64," + base64.b64encode(out.getvalue()).decode("ascii")
+
+
 jinja_env = Environment(loader=FileSystemLoader(TEMPLATE_DIR), autoescape=True)
+jinja_env.filters["image_source"] = _image_source
+
+
+def _render(diaries: List[CaseDiary]) -> str:
+    return jinja_env.get_template(TEMPLATE_NAME).render(diaries=diaries, font_css=_font_css())
 
 
 def format_diary_to_html(diary: CaseDiary) -> str:
     """Renders a single Case Diary into standalone print-ready HTML matching Form 120A."""
-    template = jinja_env.get_template("form_120a.html")
-    return template.render(diary=diary, diaries=[diary])
+    return _render([diary])
 
 
 def format_complete_case_diary_to_html(diaries: List[CaseDiary]) -> str:
     """Renders all chronological daily diaries of a case into one print-ready HTML document."""
-    template = jinja_env.get_template("form_120a.html")
-    return template.render(diary=diaries[0] if diaries else None, diaries=diaries)
+    return _render(diaries)

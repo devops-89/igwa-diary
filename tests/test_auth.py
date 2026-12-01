@@ -280,9 +280,10 @@ class TestCaseDiaryAuth(IsolatedDiaryTest):
             case_id, diary_id = own["case_id"], own["diary_id"]
             progress = a.get(f"{ROOT}/diary/{diary_id}/progress").json()["progress"]
             entry_id = progress[-1]["entry_id"]
-            uploaded = a.post(ROOT + "/evidence/upload", data={
-                "case_id": case_id, "diary_id": diary_id, "entry_id": entry_id, "user_id": USER_B,
-            }, files={"file": ("note.txt", b"private evidence", "text/plain")})
+            uploaded = a.post(f"{ROOT}/{case_id}/evidence/upload", data={
+                "user_id": USER_B,
+                "evidence_category": "OTHER",
+            }, files={"files": ("note.txt", b"private evidence", "text/plain")})
             self.assertEqual(uploaded.status_code, 200, uploaded.text)
             evidence = uploaded.json()
             evidence_id = evidence["evidence_id"]
@@ -313,11 +314,10 @@ class TestCaseDiaryAuth(IsolatedDiaryTest):
             ):
                 with self.subTest(method=method, path=path):
                     self.assertEqual(b.request(method, ROOT + path, **kwargs).status_code, 404)
-            for data in ({"case_id": case_id}, {"case_id": other["case_id"], "diary_id": diary_id},
-                         {"case_id": other["case_id"], "entry_id": entry_id}):
-                response = b.post(ROOT + "/evidence/upload", data=data,
-                                  files={"file": ("note.txt", b"denied", "text/plain")})
-                self.assertEqual(response.status_code, 404)
+            response = b.post(f"{ROOT}/{case_id}/evidence/upload",
+                              data={"evidence_category": "OTHER"},
+                              files={"files": ("note.txt", b"denied", "text/plain")})
+            self.assertEqual(response.status_code, 404)
             self.assertEqual(self.upload.call_count, calls)
             b_entry = b.get(f"{ROOT}/diary/{other['diary_id']}/progress").json()["progress"][-1]["entry_id"]
             res = b.put(f"{ROOT}/progress/{b_entry}", json={"evidence_ids": [evidence_id], "updated_by": USER_A})

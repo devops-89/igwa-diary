@@ -51,7 +51,7 @@ igwa/
 │   │   ├── markdown_formatter.py # चैटबॉट मार्कडाउन रेंडरर
 │   │   └── pdf_formatter.py      # Headless Chromium HarfBuzz PDF जनरेटर
 │   ├── templates/
-│   │   └── form_120a.html        # आधिकारिक 2-कॉलम प्रपत्र 120A टेम्पलेट
+│   │   └── form_120a_paged.html  # आधिकारिक 2-कॉलम प्रपत्र 120A टेम्पलेट
 │   ├── samples/                  # वास्तविक पुलिस केस टेस्ट फाइल्स
 │   │   ├── sample_fir_goriyakothi.txt # धोखाधड़ी एवं फर्जी ऋण कांड (BNS 318)
 │   │   ├── sample_fir_mining.txt # डुमरिया थाना कांड सं० 46/23 (बालू जब्ती)
@@ -71,6 +71,17 @@ igwa/
 
 ---
 
+## PDF rendering
+
+All case diary PDFs come from one renderer: headless Chromium (Chrome, Chromium, Edge or Brave) printing
+`igwa_diary/templates/form_120a_paged.html` with the fonts in `igwa_diary/assets/fonts`. No network access is
+needed to render. There is no fallback renderer: if the form cannot be laid out completely, nothing is published,
+the API returns `pdf_status: failed` and `retry_pdf_url` publishes the PDF once the cause is fixed.
+The published PDF of a locked diary is reused as it is, including inside the cumulative PDF.
+`PDF_RENDER_TIMEOUT` (seconds, default 60) limits one render.
+
+---
+
 ## 🚀 Integration Guide & Production REST API
 
 ### Production Workflow (Post-OCR App Payload Flow):
@@ -82,7 +93,7 @@ igwa/
      [Task 1: MongoDB Persistence]                             [Task 2: Form 120A Case Diary Generation]
      - Store case in 'cases' collection                        - Generate legal paragraphs (BNSS 192)
      - Multi-lingual structure ({en, hi, org})                 - Generate Chatbot Markdown Table & HTML
-     - Get unique case ObjectId (_id)                          - Compile official court PDF (ReportLab)
+     - Get unique case ObjectId (_id)                          - Compile official court PDF (Chromium)   
                  │                                                               │
                  └────────────────────────────────┬──────────────────────────────┘
                                                   ▼

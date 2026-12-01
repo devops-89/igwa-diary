@@ -5,6 +5,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.error import URLError
 
@@ -44,24 +45,36 @@ def token(user_id=USER_A, *, key=SECRET, algorithm="HS256", **overrides):
 class IsolatedDiaryTest(unittest.TestCase):
     def setUp(self):
         self.db = mongomock.MongoClient()["test_diary"]
+        self.blobs = {}  # fake Blob storage: URL -> PDF bytes
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.dict(os.environ, JWT_ENV))
+        self.enterContext(patch.dict(os.environ, {"BASE_URL": ORIGIN}))
+        # mongomock has no sessions. Exercise the transaction's writes with its
+        # in-memory collections; a real replica set is needed for rollback semantics.
+        session = self.enterContext(patch.object(self.db.client, "start_session"))
+        session.return_value.__enter__.return_value = SimpleNamespace(
+            with_transaction=lambda callback, **kwargs: callback(None),
+        )
         self.enterContext(patch.object(database, "get_mongo_client", return_value=self.db.client))
         self.enterContext(patch.object(database, "get_db_name", return_value=self.db.name))
         self.enterContext(patch.object(api, "OUTPUT_DIR", str(folder)))
         self.enterContext(patch.object(api, "EVIDENCE_DIR", str(folder / "evidence")))
         self.enterContext(patch.object(api, "GENERATED_PDFS", {}))
         self.enterContext(patch.object(api, "_PDF_CACHE_GENERATION", {}))
-        self.enterContext(patch("igwa_diary.formatters.pdf_formatter._find_browser_binary", return_value=None))
         self.enterContext(patch("urllib.request.urlopen", side_effect=URLError("Offline test")))
         self.upload = self.enterContext(patch.object(publisher, "upload_pdf_to_blob", side_effect=self.fake_upload))
         self.delete = self.enterContext(patch.object(publisher, "delete_blob", return_value=True))
+        self.download = self.enterContext(patch.object(publisher, "download_blob", side_effect=self.blobs_get))
         self.enterContext(patch.object(api, "upload_pdf_to_blob", return_value=None))
 
-    @staticmethod
-    def fake_upload(data, filename, **kwargs):
+    def fake_upload(self, data, filename, **kwargs):
         assert data.startswith(b"%PDF")
-        return f"https://test.public.blob.vercel-storage.com/case_diaries/{ObjectId()}-{filename}"
+        url = f"https://test.public.blob.vercel-storage.com/case_diaries/{ObjectId()}-{filename}"
+        self.blobs[url] = data
+        return url
+
+    def blobs_get(self, url, **kwargs):
+        return self.blobs.get(url)
 
     @staticmethod
     def client(user_id=USER_A):
