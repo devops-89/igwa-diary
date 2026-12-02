@@ -18,7 +18,6 @@ from pydantic import BaseModel, ConfigDict, Field, WithJsonSchema
 from typing import Annotated, List, Optional, Any
 import os
 import re
-import base64
 import hashlib
 import json
 import shutil
@@ -339,12 +338,6 @@ def _existing_diary_response(case_id: str, diary_doc: Dict[str, Any]) -> ApiResp
     case_doc = get_case_from_mongodb(case_id)
     entries = get_entries_for_diary_from_mongodb(diary_id)
     diary = build_case_diary_model_from_db(case_doc, diary_doc, entries)
-    try:
-        final_url = finalized_pdf_url(diary_doc, entries)
-        pdf_bytes = final_diary_pdf(final_url) if final_url else get_diary_pdf(diary)
-    except (PdfRenderError, PdfPublishError) as e:
-        logger.warning(f"PDF unavailable for diary {diary_id}: {e}")
-        pdf_bytes = None
     return ApiResponse(
         success=True,
         message=(
@@ -357,7 +350,6 @@ def _existing_diary_response(case_id: str, diary_doc: Dict[str, Any]) -> ApiResp
         diary_reused=True,
         case_diary=_diary_response(diary, diary_doc.get("summary")),
         markdown=get_diary_markdown(diary, include_checklist=True),
-        pdf_base64=base64.b64encode(pdf_bytes).decode("ascii") if pdf_bytes else None,
         **_publish_pdfs(case_id, diary_id),
     )
 
@@ -470,7 +462,6 @@ async def process_fir_payload(payload: FIRPayload, authenticated_user: Authentic
             db_saved=db_saved,
             case_diary=_diary_response(diary, payload.summary if db_saved else None),
             markdown=md_output,
-            pdf_base64=base64.b64encode(pdf_bytes).decode("ascii") if pdf_bytes else None,
             **pdf,
         )
 
@@ -984,7 +975,12 @@ def get_diary_progress(diary_id: str, authenticated_user: AuthenticatedUser):
     summary="Update Investigation Progress Entry (if Diary is OPEN)"
 )
 def update_progress(entry_id: str, req: UpdateProgressRequest, authenticated_user: AuthenticatedUser):
-    """Updates an existing investigation progress entry. Blocked if the diary is LOCKED."""
+    """
+    Updates an investigation progress entry. Blocked if the diary is LOCKED (403).
+    Only entries created through the Progress API can be edited: the case introduction with
+    the original application (paragraph 02), the opening and closing paragraphs and evidence
+    paragraphs are protected (403).
+    """
     _require_entry(entry_id, authenticated_user)
     try:
         updated = update_progress_entry_in_mongodb(

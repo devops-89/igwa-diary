@@ -1011,6 +1011,9 @@ def add_progress_entry_to_mongodb(
     """
     Adds an investigation progress entry to the appropriate date-wise diary; if that
     diary is locked, to the next date's diary. The entry keeps the actual activity date.
+    Every call creates its own entry with the next paragraph number: progress is never
+    merged into an existing paragraph, in particular not into the case introduction and
+    original application (paragraph 02 of Diary 01).
     Enforces sequential paragraph numbering and full timestamping.
     `title` is the Gemini-generated short Hindi activity title (stored once, reused for PDF).
     """
@@ -1064,66 +1067,7 @@ def add_progress_entry_to_mongodb(
                     {"$set": {"diaryId": target_diary_id, "updatedAt": now}}
                 )
 
-    # Day 01 consolidates progress into its overview until the first evidence row.
-    # Subsequent progress follows that row to preserve investigation order.
-    if int(diary_doc.get("diaryNo", 1)) == 1 and not any(e.get("evidenceUpload") for e in existing_entries):
-        para2_entry = next(
-            (e for e in existing_entries if e.get("paraNumber") == "(02)" or e.get("entryNumber") == 2),
-            None
-        )
-        if para2_entry and len(existing_entries) <= 3:
-            old_text = para2_entry.get("entryText", {}).get("hi") if isinstance(para2_entry.get("entryText"), dict) else str(para2_entry.get("entryText", ""))
-            prefix = f"[{action_location}] " if action_location and action_location != "कांड दैनिकी अवलोकन" else ""
-            time_note = f" (समय: {act_time})" if act_time else ""
-            if normalize_date_label(para2_entry.get("activityDate") or norm_date) != norm_date:
-                time_note = f" (दिनांक: {norm_date}" + (f", समय: {act_time})" if act_time else ")")
-            appended_block = f"{prefix}{progress}{time_note}"
-            new_text = f"{old_text}\n\n{appended_block}".strip() if old_text else appended_block
-
-            existing_urls = list(para2_entry.get("supportedUrls") or [])
-            seen_url_keys = {(u.get("evidenceId") or u.get("url")) for u in existing_urls if isinstance(u, dict)}
-            for ru in resolved_urls:
-                key = ru.get("evidenceId") or ru.get("url")
-                if key not in seen_url_keys:
-                    existing_urls.append(ru)
-                    seen_url_keys.add(key)
-
-            existing_eids = list(para2_entry.get("evidenceIds") or [])
-            for eid in unique_evd_ids:
-                if eid not in existing_eids:
-                    existing_eids.append(eid)
-
-            history_item = {
-                "action": "CONSOLIDATED_UPDATE",
-                "timestamp": now,
-                "userId": creator_id,
-                "appendedText": appended_block,
-                "previousText": old_text,
-                "newText": new_text,
-            }
-            with _changing_diary_content(diary_doc["_id"]):
-                # Matching on the text read above prevents overwriting a concurrent append.
-                saved = entries_coll.update_one(
-                    {"_id": para2_entry["_id"], "entryText": para2_entry.get("entryText")},
-                    {
-                        "$set": {
-                            "entryText": {"en": new_text, "hi": new_text, "org": new_text},
-                            "supportedUrls": existing_urls,
-                            "evidenceIds": existing_eids,
-                            "category": DIARY_ENTRY_CATEGORY.EVIDENCE if existing_urls else para2_entry.get("category", DIARY_ENTRY_CATEGORY.DIARY_RECORD),
-                            "updatedAt": now,
-                            "updatedById": creator_id,
-                        },
-                        "$push": {"history": history_item},
-                    }
-                )
-                if saved.matched_count == 0:
-                    raise RuntimeError("The diary changed while saving. Progress was not saved; please retry.")
-                diaries_coll.update_one({"_id": diary_doc["_id"]}, {"$set": {"updatedAt": now}})
-            return entries_coll.find_one({"_id": para2_entry["_id"]})
-
-    # DAY 02+ RULE:
-    # If a closure entry already exists at the end of an OPEN Day 02+ diary,
+    # If a closure entry already exists at the end of an OPEN diary,
     # insert the new progress entry before the closure entry and bump the closure entry's number.
     # (Only diaries created before closure moved to the lock step can contain one.)
     closure_entry = None
@@ -1195,6 +1139,20 @@ def add_progress_entry_to_mongodb(
     return entry_doc
 
 
+def is_progress_entry(entry: Dict[str, Any]) -> bool:
+    """
+    True only for entries created through the Progress API. The opening paragraph, the case
+    introduction with the original application (paragraph 02 of Diary 01), the closing
+    paragraph and evidence paragraphs are system entries. Progress entries are recognised by
+    their first history record (`CREATED`), which no system entry has, so this also holds for
+    diaries saved before any marker existed. Nothing is added to the stored documents.
+    """
+    if entry.get("evidenceUpload"):
+        return False
+    history = entry.get("history") or []
+    return bool(history) and isinstance(history[0], dict) and history[0].get("action") == "CREATED"
+
+
 @_serialized_per_case(_case_id_of_entry)
 def update_progress_entry_in_mongodb(
     entry_id: str,
@@ -1222,6 +1180,11 @@ def update_progress_entry_in_mongodb(
         raise ValueError("Progress entry not found.")
     if entry.get("evidenceUpload"):
         raise PermissionError("Evidence upload entries cannot be edited as progress.")
+    if not is_progress_entry(entry):
+        raise PermissionError(
+            "Only investigation progress entries can be edited. The case introduction, "
+            "original application and other system paragraphs are protected."
+        )
 
     diary_doc = get_diary_from_mongodb(entry.get("caseDiaryId"))
     if diary_doc and diary_doc.get("isLocked", False):
@@ -1885,6 +1848,11 @@ def build_case_diary_model_from_db(
             title=e.get("title") or None,
             action_location=e.get("actionLocation") or None,
             content=txt,
+            application_text=(
+                meta.complaint_text
+                if meta and meta.complaint_text and diary_no_int == 1 and e.get("paraNumber") == "(02)"
+                and not e.get("evidenceUpload") else None
+            ),
             images=imgs,
             evidence_refs=refs,
             entry_id=str(e.get("_id")),

@@ -74,10 +74,12 @@ class CaseDiaryGenerator:
             f"घटना की तिथि {meta.incident_date or meta.fir_date} एवं घटनास्थल {meta.place_of_occurrence} अंकित है।"
         ]
 
+        # The application is a source document: inserted exactly as received, and omitted
+        # together with its heading when none was received.
         if meta.complaint_text and meta.complaint_text.strip():
             obs_parts.append(
                 f"वादी द्वारा प्रस्तुत मूल {vadi_doc} का विवरण निम्न प्रकार है :-\n"
-                f"{meta.complaint_text.strip()}"
+                f"{meta.complaint_text}"
             )
 
         if meta.sho_order and meta.sho_order.strip():
@@ -125,7 +127,8 @@ class CaseDiaryGenerator:
             time=None,
             action_location="कांड दैनिकी अवलोकन",
             content=para_2_content,
-            images=meta.evidence_images or []
+            images=meta.evidence_images or [],
+            application_text=meta.complaint_text or None,
         ))
 
         checklist = get_investigation_checklist(meta.acts_and_sections, is_ud_case=meta.is_ud_case)

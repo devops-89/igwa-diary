@@ -1,283 +1,1302 @@
-# IGWA (इगवा) — पुलिस केस दैनिकी (Case Diary) एवं मेटाडेटा इंजन
+# IGWA Case Diary Service (`igwa_diary`)
 
-**IGWA** पुलिस सहायता प्रणाली का मुख्य अन्वेषण मॉड्यूल, जो प्रथम सूचना रिपोर्ट (FIR) या हस्तलिखित आवेदन के OCR टेक्स्ट से विधिक मेटाडेटा निष्कर्षित करता है तथा भारतीय दंड कानूनों (BNS / BNSS एवं IPC / CrPC) के तहत आधिकारिक **अनुसूची 47, प्रपत्र संख्या 120 अ (Form 120A)** केस दैनिकी स्वतः तैयार करता है।
+A FastAPI microservice that turns the OCR metadata of a First Information Report (FIR) into the official Bihar Police **Schedule 47, Form 120A** Case Diary (केस दैनिकी), keeps the diary up to date as the investigation progresses, and publishes it as a court-ready PDF.
 
----
-
-## 📌 मुख्य विशेषताएं
-
-1. **FIR / OCR मेटाडेटा निष्कर्षण (Metadata Extraction)**:
-   - जिला, थाना, कांड संख्या, वर्ष, दिनांक, समय
-   - धाराएं (IPC / BNS / विशेष अधिनियम जैसे 21MM(DR) Act, Arms Act, NDPS आदि)
-   - घटनास्थल (Place of Occurrence) एवं चौहद्दी (उत्तर, दक्षिण, पूरब, पश्चिम)
-   - वादी/सूचक (Complainant) एवं अभियुक्त (Accused) विवरण
-   - अनुसंधानकर्ता (IO) का नाम एवं पद (पु०अ०नि० / पु०स०अ०नि० / परि०पु०अ०नि०)
-   - जप्ती सूची (Seizure List) एवं वाहन विवरण (इंजन नं०, चेचिस नं०, रजिस्ट्रेशन नं०)
-   - अप्राकृतिक मृत्यु (U.D. Case / धारा 194 BNSS) हेतु 9-सूत्रीय मृत्यु समीक्षा रिपोर्ट (Inquest Report)
-
-2. **विधिक केस दैनिकी (Case Diary 01) निर्माण**:
-   - न्यायालय एवं पुलिस नियमावली के अनुरूप द्वि-स्तंभीय (2-Column) प्रपत्र 120A प्रारूप
-   - क्रमिक पैरा संख्या: `(01)` अनुसंधान भार ग्रहण, `(02)` जप्ती सूची / मृत्यु समीक्षा, `(03)` वादी का पुनः बयान, `(04)` प्रस्थान, `(05)` घटनास्थल निरीक्षण व चौहद्दी, `(06)-(07)` साक्षियों के बयान, `(08)` प्रस्थान, `(09)` थाना वापसी, `(10)` दैनिकी बंद व समर्पण।
-
-3. **BNS / BNSS विधिक ब्रिज (Statutory Crosswalk)**:
-   - 1 जुलाई 2024 से लागू नए कानूनों का स्वतः मानचित्रण:
-     - चोरी: IPC 379 ➔ **BNS 303(2)**
-     - चोरी का माल: IPC 411 ➔ **BNS 317(2)**
-     - केस दैनिकी: CrPC 172 ➔ **BNSS 192**
-     - गवाह बयान: CrPC 161 ➔ **BNSS 180**
-     - सर्च व सीजर वीडियोग्राफी: **BNSS धारा 105**
-   - नए पुलिस पदाधिकारियों के लिए प्रत्येक कदम पर कानूनी चेकलिस्ट।
-
-4. **विविध आउटपुट प्रारूप (Multi-Format Support)**:
-   - **JSON**: चैटबॉट और फ्रंटएंड ऐप्स के लिए संरचित डेटा।
-   - **Markdown**: चैटबॉट चैट स्क्रीन पर तुरंत प्रदर्शित होने योग्य संरचित तालिका।
-   - **Print-ready HTML / PDF**: आधिकारिक कोर्ट/थाना प्रिंटआउट हेतु शत-प्रतिशत सटीक प्रपत्र 120A।
+> **Version:** API `3.0.0` (package `1.0.0`) · **Language:** Python 3.11 · **Database:** MongoDB · **PDF store:** Vercel Blob
 
 ---
 
-## 📁 प्रोजेक्ट संरचना
+## Table of Contents
 
+1. [Project Overview](#1-project-overview)
+2. [Key Features](#2-key-features)
+3. [Technology Stack](#3-technology-stack)
+4. [System Architecture and Workflows](#4-system-architecture-and-workflows)
+5. [Project Directory Structure](#5-project-directory-structure)
+6. [Prerequisites and Installation](#6-prerequisites-and-installation)
+7. [Environment Variables and Configuration](#7-environment-variables-and-configuration)
+8. [Authentication, Authorization and CSRF](#8-authentication-authorization-and-csrf)
+9. [API Reference](#9-api-reference)
+10. [MongoDB Collections and Relationships](#10-mongodb-collections-and-relationships)
+11. [OCR Payload Processing, AI Models and Fallbacks](#11-ocr-payload-processing-ai-models-and-fallbacks)
+12. [Case Management and Diary Lifecycle](#12-case-management-and-diary-lifecycle)
+13. [Progress Tracking and Diary Locking](#13-progress-tracking-and-diary-locking)
+14. [Evidence Upload, Management and Storage](#14-evidence-upload-management-and-storage)
+15. [PDF Generation and Vercel Blob Integration](#15-pdf-generation-and-vercel-blob-integration)
+16. [Error Handling, Retries and Logging](#16-error-handling-retries-and-logging)
+17. [Local Development and Server Startup](#17-local-development-and-server-startup)
+18. [Production Deployment and Service Management](#18-production-deployment-and-service-management)
+19. [Testing](#19-testing)
+20. [Security Considerations](#20-security-considerations)
+21. [Troubleshooting and Known Limitations](#21-troubleshooting-and-known-limitations)
+
+---
+
+## 1. Project Overview
+
+IGWA is a police assistance platform. This repository is its **Python case-diary engine**. It sits behind a Node.js (NestJS) backend that handles login, and is called by a Flutter mobile app.
+
+**Objectives**
+
+- Accept the OCR metadata of an FIR and create a *case* with its first *diary* (Diary 01).
+- Generate Diary 01 in the Form 120A two-column layout, in Hindi, under BNSS Section 192 (formerly CrPC 172).
+- Record investigation progress day by day, with continuous paragraph numbering across diaries.
+- Lock a diary at the end of the day with the officer's signature, after which it can never change.
+- Store evidence files (photographs, PDFs, documents, video, audio) and place them in the diary.
+- Publish two PDFs per change: the diary's own PDF and a cumulative PDF of the whole case.
+
+**Where this service fits**
+
+```mermaid
+flowchart LR
+    App["Flutter app"] -->|"OCR payload, progress, uploads"| Py["IGWA Case Diary service<br/>(this repository)"]
+    App -->|"login"| Node["Node.js / NestJS backend"]
+    Node -->|"issues accessToken JWT"| App
+    Py -->|"verifies the same JWT"| Py
+    Py <-->|"cases, diaries, entries, evidence"| Mongo[("MongoDB")]
+    Py -->|"PDFs and evidence files"| Blob[("Vercel Blob")]
+    Py -->|"titles, paraphrase"| Gemini["Google Gemini"]
+    Py -->|"HTML to PDF"| Chrome["Headless Chromium"]
+    Node <--> Mongo
 ```
+
+The Node.js backend and this service share one MongoDB database (`Igwa`). This service never issues tokens; it only **verifies** the access token that the Node.js backend issued.
+
+---
+
+## 2. Key Features
+
+| Area | What it does |
+|---|---|
+| FIR intake | One endpoint takes the OCR payload, saves the case, generates Diary 01 and publishes the PDFs. Repeating the same FIR returns the existing diary instead of creating a second one. |
+| Form 120A | Official two-column layout, Devanagari shaped correctly by headless Chromium, A4 pagination, embedded fonts (Roboto, Noto Sans Devanagari). |
+| Date-wise diaries | One diary per calendar date (IST). Paragraph numbers continue across all diaries of a case and never restart. |
+| Progress entries | Free text from the officer; a short Hindi title is generated by Gemini (with a fixed fallback). Date and time come from the server clock in `Asia/Kolkata`. |
+| Locking | `POST /diary/{id}/lock` records officer, time and signature, appends the closing statement and makes that diary read-only. Later work goes to the next date's diary. |
+| Evidence | Up to 10 files per request, validated by extension, MIME type and file signature. Stored in Vercel Blob, numbered per case (`<FIR>-EVE-01`), and written into the diary as paragraphs in one transaction. |
+| PDFs | Per-diary PDF and cumulative case PDF, published to Vercel Blob. A stored PDF is reused unless content changed. Locked diaries' PDFs are final and are copied, never re-rendered. |
+| Chat history | Stores AI chat messages per case and per user. |
+| Paraphrasing | Stateless Gemini endpoint that rewrites text in professional police language. Nothing is stored. |
+| BNS / BNSS mapping | `bns_mapper.py` maps IPC sections to BNS and CrPC sections to BNSS. |
+| Security | Verifies the Node.js access JWT (cookie or Bearer), double-submit CSRF check, per-user case ownership, `Cache-Control: private, no-store` on every response. |
+
+---
+
+## 3. Technology Stack
+
+| Layer | Technology |
+|---|---|
+| Language | Python 3.11 (the Docker image uses `python:3.11-slim`) |
+| Web framework | FastAPI, served by Uvicorn |
+| Data models | Pydantic v2 |
+| Database | MongoDB through `pymongo` (+ `dnspython` for `mongodb+srv://`) |
+| Auth | `PyJWT[crypto]` (HS\*, RS\*, ES\*, PS\*, EdDSA) |
+| Templates | Jinja2 (`templates/form_120a_paged.html`) |
+| PDF rendering | Headless Chromium / Chrome / Edge / Brave via `--print-to-pdf` |
+| PDF merging and checks | `pypdf` |
+| Images | Pillow (installed through `pillow-heif`) and `pillow-heif` for HEIC/HEIF |
+| Document checks | `olefile` for `.doc` signatures |
+| LLM | Google Gemini over plain HTTPS (`urllib`). OpenAI-compatible providers are supported by `llm_client.py`. |
+| File storage | Vercel Blob REST API |
+| Container | Docker, Docker Compose |
+| Tests | `unittest`, `mongomock`, `httpx`, `PyMuPDF`, `reportlab` |
+
+---
+
+## 4. System Architecture and Workflows
+
+### 4.1 Components
+
+```mermaid
+flowchart TB
+    subgraph API["igwa_diary/api.py (FastAPI)"]
+        R["Routers<br/>AuthenticatedRoute"]
+    end
+    AUTH["auth.py<br/>JWT + CSRF"]
+    DB["database.py<br/>MongoDB access, locks, numbering"]
+    GEN["generator.py<br/>Diary 01 text"]
+    MOD["models.py<br/>Pydantic models, payload parser"]
+    LLM["llm_client.py<br/>titles, paraphrase"]
+    EVI["evidence.py<br/>file validation"]
+    PUB["publisher.py<br/>publish, retry, clean up"]
+    STO["storage.py<br/>Vercel Blob client"]
+    FMT["formatters/<br/>html, markdown, pdf"]
+    LIST["case_list.py<br/>GET /cases mapping"]
+
+    R --> AUTH
+    R --> DB
+    R --> GEN
+    R --> LLM
+    R --> EVI
+    R --> PUB
+    R --> LIST
+    GEN --> MOD
+    PUB --> FMT
+    PUB --> STO
+    PUB --> DB
+    DB --> MOD
+    FMT --> MOD
+```
+
+### 4.2 FIR intake: `POST /process-fir-payload`
+
+```mermaid
+sequenceDiagram
+    participant App as Flutter app
+    participant API as FastAPI
+    participant DB as MongoDB
+    participant PDF as Chromium
+    participant Blob as Vercel Blob
+
+    App->>API: POST OCR payload (cookie or Bearer)
+    API->>API: verify JWT, CSRF
+    API->>API: parse payload into FIRMetadata
+    API->>API: generate Diary 01 + Markdown
+    API->>PDF: render diary PDF (thread)
+    API->>DB: create_case_diary_once (one lock per process)
+    alt FIR already has a diary
+        DB-->>API: existing latest diary
+        API-->>App: diary_reused = true, no new data written
+    else new FIR
+        DB-->>API: case_id, diary saved
+        API->>PDF: render diary PDF and cumulative PDF
+        API->>Blob: upload both PDFs
+        API->>DB: save PDF URLs and revisions
+        API-->>App: case_id, diary_id, pdf_download_url, diary_pdf_url
+    end
+```
+
+If the database is unreachable the response is still `success: true` with `db_saved: false`, and only the diary PDF is uploaded. If PDF rendering or upload fails after the case is saved, the response carries `pdf_status: "failed"` and a `retry_pdf_url`.
+
+### 4.3 Daily investigation cycle
+
+```mermaid
+flowchart TD
+    A["POST /case/{id}/progress or evidence upload"] --> B{"Is there an OPEN diary<br/>for today's date?"}
+    B -- yes --> E["Append entry to that diary"]
+    B -- "no diary for the date" --> C["Create new diary<br/>next diaryNo, opening paragraph"]
+    B -- "diary of the date is LOCKED" --> D["Move to the next date<br/>and repeat the check"]
+    C --> E
+    D --> B
+    E --> F["Publish diary PDF and case PDF"]
+    F --> G["POST /diary/{id}/lock"]
+    G --> H["Closing paragraph added<br/>signature saved, diary read-only"]
+    H --> A
+```
+
+---
+
+## 5. Project Directory Structure
+
+```text
 igwa/
-├── igwa_diary/                   # मुख्य पायथन पैकेज
-│   ├── __init__.py               # पैकेज एक्सपोर्ट्स व शॉर्टकट फंक्शन्स
-│   ├── models.py                 # Pydantic v2 डेटा मॉडल्स व स्कीमा
-│   ├── extractor.py              # नियम-आधारित एवं पैटर्न FIR एक्सट्रैक्टर
-│   ├── generator.py              # केस दैनिकी 01 (रेगुलर एवं UD कांड) निर्माता
-│   ├── bns_mapper.py             # IPC <-> BNS एवं CrPC <-> BNSS विधिक मैपर
-│   ├── llm_client.py             # बहु-मॉडल LLM एक्सट्रैक्टर (Gemini/OpenAI/Groq)
+├── igwa_diary/                      # Python package
+│   ├── __init__.py                  # Public helpers: extract_metadata, generate_case_diary, get_diary_pdf, ...
+│   ├── api.py                       # FastAPI app, all routes, PDF memory/disk cache
+│   ├── auth.py                      # Access-token (JWT) verification and CSRF validation
+│   ├── database.py                  # MongoDB access, case/diary/entry/evidence logic, locks, numbering
+│   ├── models.py                    # Pydantic models, OCR payload parser, request/response schemas
+│   ├── generator.py                 # Builds Diary 01 paragraphs (regular and unnatural-death cases)
+│   ├── extractor.py                 # Rule-based FIR text extractor (library use, not used by the API)
+│   ├── llm_client.py                # Gemini / OpenAI-compatible client: titles, paraphrase, text extraction
+│   ├── bns_mapper.py                # IPC to BNS, CrPC to BNSS mapping
+│   ├── case_list.py                 # Read-side mapping for GET /cases
+│   ├── evidence.py                  # Evidence categories, limits, file-signature validation
+│   ├── publisher.py                 # Publishes PDFs to Blob; retries, locks, clean-up of old versions
+│   ├── storage.py                   # Vercel Blob client (upload, download, delete, signed links)
 │   ├── formatters/
-│   │   ├── html_formatter.py     # प्रपत्र 120A HTML रेंडरर (Jinja2)
-│   │   ├── markdown_formatter.py # चैटबॉट मार्कडाउन रेंडरर
-│   │   └── pdf_formatter.py      # Headless Chromium HarfBuzz PDF जनरेटर
+│   │   ├── html_formatter.py        # Jinja2 rendering of Form 120A, embedded fonts
+│   │   ├── markdown_formatter.py    # Markdown table for chat bubbles
+│   │   └── pdf_formatter.py         # Headless Chromium printing, layout check, PDF merge
 │   ├── templates/
-│   │   └── form_120a_paged.html  # आधिकारिक 2-कॉलम प्रपत्र 120A टेम्पलेट
-│   ├── samples/                  # वास्तविक पुलिस केस टेस्ट फाइल्स
-│   │   ├── sample_fir_goriyakothi.txt # धोखाधड़ी एवं फर्जी ऋण कांड (BNS 318)
-│   │   ├── sample_fir_mining.txt # डुमरिया थाना कांड सं० 46/23 (बालू जब्ती)
-│   │   └── sample_fir_ud.txt     # कुढ़नी थाना कांड सं० 04/23 (यू०डी० केस)
-│   └── api.py                    # FastAPI REST माइक्रो-सर्विस
-├── static/
-│   └── app.html                  # इंटरएक्टिव वेब डैशबोर्ड व प्रपत्र 120A पूर्वावलोकन
-├── tests/
-│   └── test_diary.py             # यूनिट एवं इंटीग्रेशन टेस्ट सूट
-├── output/                       # उत्पन्न दैनिकी PDF / HTML
-├── run_server.py                 # लोकल / प्रोडक्शन सर्वर रनर
-├── run_tunnel.py                 # पब्लिक Ngrok / Cloudflare टनल रनर
-├── Dockerfile                    # लिनक्स प्रोडक्शन कंटेनर विथ क्रोमियम
-├── docker-compose.yml            # सिंगल-कमांड प्रोडक्शन डिप्लॉयमेंट
-└── requirements.txt
+│   │   ├── form_120a_paged.html     # Template used for every PDF
+│   │   └── form_120a.html           # Older template, not referenced by the code
+│   └── assets/fonts/                # Roboto and Noto Sans Devanagari (+ licences)
+├── tests/                           # unittest suite (isolated, see section 19)
+│   ├── diary_test_support.py        # Shared mongomock / fake Blob / JWT fixtures
+│   ├── test_auth.py  test_case_list.py  test_diary.py  test_evidence.py
+│   ├── test_paraphrase.py  test_pdf_layout.py  test_node_token_integration.py
+│   └── requirements.txt             # Test-only dependencies
+├── output/                          # Runtime files (git-ignored contents)
+│   ├── diaries/                     # Disk cache: <diary_id>.v3.pdf
+│   └── evidence/<case_id>/          # Local copies of uploaded evidence
+├── run_server.py                    # Uvicorn launcher
+├── run_tunnel.py                    # Server + public tunnel (ngrok or Cloudflare) for demos
+├── Dockerfile                       # python:3.11-slim + Chromium + fonts
+├── docker-compose.yml               # Single-service deployment
+├── requirements.txt                 # Runtime dependencies
+├── .env.example                     # Configuration template
+├── DATABASE_ANALYSIS.md             # Review of the live database (collections, relations)
+├── example.py, example_app_payload.py   # Usage samples
+└── README.md
 ```
 
 ---
 
-## PDF rendering
+## 6. Prerequisites and Installation
 
-All case diary PDFs come from one renderer: headless Chromium (Chrome, Chromium, Edge or Brave) printing
-`igwa_diary/templates/form_120a_paged.html` with the fonts in `igwa_diary/assets/fonts`. No network access is
-needed to render. There is no fallback renderer: if the form cannot be laid out completely, nothing is published,
-the API returns `pdf_status: failed` and `retry_pdf_url` publishes the PDF once the cause is fixed.
-The published PDF of a locked diary is reused as it is, including inside the cumulative PDF.
-`PDF_RENDER_TIMEOUT` (seconds, default 60) limits one render.
+### Prerequisites
+
+| Requirement | Notes |
+|---|---|
+| Python | 3.11 recommended (the tests use `TestCase.enterContext`, which needs 3.11+) |
+| Chromium-based browser | Chrome, Chromium, Edge or Brave. **Required to make any PDF.** There is no fallback renderer. |
+| MongoDB | Atlas or self-managed. Evidence upload uses a transaction, so it needs a **replica set** (Atlas always is one). |
+| Vercel Blob store | A read-write token (`BLOB_READ_WRITE_TOKEN`) for PDFs and evidence |
+| Gemini API key | Optional but recommended: progress titles and paraphrasing |
+| Node.js backend | Issues the `accessToken` that this service verifies |
+| Docker | Only for container deployment |
+
+The browser is located automatically: well-known macOS and Windows install paths first, then `google-chrome`, `google-chrome-stable`, `chrome`, `chromium`, `chromium-browser`, `msedge`, `brave-browser` on `PATH`.
+
+### Install
+
+```bash
+git clone <repository-url> igwa
+cd igwa
+
+python -m venv .venv
+# Linux / macOS
+source .venv/bin/activate
+# Windows PowerShell
+.venv\Scripts\Activate.ps1
+
+pip install -r requirements.txt
+cp .env.example .env          # Windows: copy .env.example .env
+# edit .env, see section 7
+```
+
+Optional extras:
+
+```bash
+pip install -r tests/requirements.txt   # to run the tests
+pip install pyngrok                     # only for `python run_tunnel.py --provider ngrok`
+```
+
+> `pyngrok` is not listed in `requirements.txt`. Cloudflare tunnels need the `cloudflared` binary on `PATH`.
 
 ---
 
-## 🚀 Integration Guide & Production REST API
+## 7. Environment Variables and Configuration
 
-### Production Workflow (Post-OCR App Payload Flow):
+Settings are read from the process environment. `python-dotenv` loads a `.env` file in the working directory at start-up. Copy `.env.example` and fill in your own values. **Never commit `.env`** (it is git-ignored and excluded from the Docker image).
+
+### 7.1 Core
+
+| Variable | Required | Default | Purpose |
+|---|---|---|---|
+| `MONGODB_URI` | **Yes** | *a built-in development URI (see section 20)* | MongoDB connection string. Always set it explicitly. |
+| `MONGODB_DB_NAME` | No | `Igwa` | Database name |
+| `BLOB_READ_WRITE_TOKEN` | **Yes** (for PDFs and evidence) | none | Vercel Blob token. `VERCEL_BLOB_TOKEN` is accepted as an alias. Without it no PDF is published and no evidence is accepted. |
+| `BASE_URL` | **Yes** (evidence upload) | derived from `NGROK_DOMAIN` | Public base URL of this API, `https://...` (or `http://localhost`). Used for evidence links. Uploads fail with 503 if it is missing or insecure. |
+| `HOST` | No | `0.0.0.0` | Bind address for `run_server.py` |
+| `PORT` | No | `8000` | Port |
+
+### 7.2 Authentication
+
+| Variable | Required | Meaning |
+|---|---|---|
+| `DIARY_JWT_ALGORITHM` | **Yes** | `HS256/384/512`, `RS*`, `ES*`, `PS*` or `EdDSA`. Must equal what the Node.js backend uses. |
+| `DIARY_JWT_ACCESS_SECRET` | If algorithm is `HS*` | Shared secret |
+| `DIARY_JWT_ACCESS_PUBLIC_KEY` | If algorithm is not `HS*` | PEM public key. Literal `\n` sequences are converted to newlines. |
+| `DIARY_JWT_USER_CLAIM` | **Yes** | Claim holding the user id, usually `sub` or `userId`. Must be a 24-character hex ObjectId string. |
+| `DIARY_JWT_TYPE_CLAIM` | See below | Claim that tells access tokens from refresh tokens. The value `header.typ` reads the JWT header `typ`. |
+| `DIARY_JWT_ACCESS_TYPE` | With the type claim | Expected value of the type claim. Set both or neither. |
+| `DIARY_JWT_ACCESS_KEY_ONLY` | See below | `true` allows verification **without** a type claim. Required when no type claim is configured. |
+| `DIARY_JWT_ISSUER` | No | If set, `iss` must match |
+| `DIARY_JWT_AUDIENCE` | No | If set, `aud` must match |
+| `DIARY_JWT_REQUIRED_CLAIMS` | No | Space-separated extra claims that must be present |
+| `DIARY_ALLOWED_ORIGINS` | For browser clients | Comma-separated exact origins, e.g. `https://app.example.com`. No wildcards, paths or credentials. Invalid values stop the service at start-up. |
+
+### 7.3 AI model
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `LLM_PROVIDER` | detected from the key | `gemini`, `openai`, `groq` or `openrouter` |
+| `GEMINI_API_KEY` / `LLM_API_KEY` / `OPENAI_API_KEY` / `GROQ_API_KEY` | none | Key. First non-empty of `LLM_API_KEY`, `GEMINI_API_KEY`, `OPENAI_API_KEY`, `GROQ_API_KEY` is used. |
+| `LLM_MODEL` | `gemini-1.5-flash` / `gpt-4o-mini` / `llama-3.3-70b-versatile` | Model override |
+| `LLM_BASE_URL` | provider default | Base URL for OpenAI-compatible providers |
+
+### 7.4 Rendering, storage and tunnels
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `PDF_RENDER_TIMEOUT` | `60` | Seconds allowed for one Chromium render |
+| `DISABLE_BROWSER_PDF` | `false` | `true`/`1` makes every PDF render fail on purpose (diagnostics) |
+| `EVIDENCE_BLOB_READ_WRITE_TOKEN` | none | Only for evidence stored in an older **private** Blob store, to sign short-lived read links |
+| `NGROK_AUTHTOKEN`, `NGROK_DOMAIN` | none | Used by `run_tunnel.py`. `NGROK_DOMAIN` also serves as the `BASE_URL` fallback. |
+
+### 7.5 Authentication configuration examples
+
+```ini
+# Node.js signs with a shared secret and marks refresh tokens with a "tokenType" claim
+DIARY_JWT_ALGORITHM=HS256
+DIARY_JWT_ACCESS_SECRET=<secret shared with the Node.js backend>
+DIARY_JWT_USER_CLAIM=sub
+DIARY_JWT_TYPE_CLAIM=tokenType
+DIARY_JWT_ACCESS_TYPE=access
+DIARY_ALLOWED_ORIGINS=https://app.example.com
 ```
-[App / OCR Team] ──► OCR Metadata Payload ──► IGWA Engine 
-                                                  │
-                 ┌────────────────────────────────┴──────────────────────────────┐
-                 ▼ (Parallel Execution)                                          ▼
-     [Task 1: MongoDB Persistence]                             [Task 2: Form 120A Case Diary Generation]
-     - Store case in 'cases' collection                        - Generate legal paragraphs (BNSS 192)
-     - Multi-lingual structure ({en, hi, org})                 - Generate Chatbot Markdown Table & HTML
-     - Get unique case ObjectId (_id)                          - Compile official court PDF (Chromium)   
-                 │                                                               │
-                 └────────────────────────────────┬──────────────────────────────┘
-                                                  ▼
-     [Final Diary Persistence & Unique URL Generation]
-     - Store diary document in 'case_diaries' collection with unique ObjectId (_id)
-     - Store paragraph entries in 'case_diary_entries' collection
-     - Generate PDF download URL: /api/download-pdf/{diary_id}
-     - Save PDF persistently to disk & cache in-memory
-                                                  │
-                                                  ▼
-     [Flutter / Mobile App] ──► Consumes case_id, diary_id & downloads PDF via download_url
+
+```ini
+# Access tokens use their own key pair, so no type claim is needed
+DIARY_JWT_ALGORITHM=RS256
+DIARY_JWT_ACCESS_PUBLIC_KEY=-----BEGIN PUBLIC KEY-----\n...\n-----END PUBLIC KEY-----
+DIARY_JWT_USER_CLAIM=userId
+DIARY_JWT_ACCESS_KEY_ONLY=true
 ```
+
+If these settings are incomplete, every protected endpoint returns **503** `Access token verification is not configured.`
 
 ---
 
-### App Team & Flutter Integration: Post-OCR Payload Endpoint
+## 8. Authentication, Authorization and CSRF
 
-#### Primary Python Endpoint: `POST /python/api/process-fir-payload` (or `/python/api/generate-from-fir`)
+### 8.1 Authentication
 
-Accepts OCR metadata payload from the mobile app team. It saves case metadata to MongoDB `cases`, generates the Case Diary 01 in parallel, saves the diary to `case_diaries` and paragraphs to `case_diary_entries`, and returns the unique diary ID and download URL for Flutter.
+Every endpoint except the health checks needs the Node.js **access token**, sent as either:
 
-*(Note: `/python/api/...`, `/api/python/...`, and `/api/...` are all supported for gateway routing).*
+- `Authorization: Bearer <jwt>`, or
+- the `accessToken` cookie.
 
-**Request (Using the 13 OCR metadata fields):**
+Bearer wins if both are sent. The token is rejected with **401** `Invalid or missing access token.` if it is missing, malformed, expired (`exp` is required and must be an integer), signed with another key or algorithm, has the wrong issuer, audience or type, or if the user claim is not a valid ObjectId. Duplicate `accessToken` cookies and duplicate or malformed `Authorization` headers are also rejected. The log records only a short reason code, never the token.
+
+Refresh tokens are rejected through the type-claim check (or by their different signing key).
+
+### 8.2 Authorization (case ownership)
+
+The authenticated user id is taken from the token, never from the request body. A user can see a case only if:
+
+- `createdById` equals the user id, or
+- the case has no `createdById` (legacy data) and `assignedToId` equals the user id.
+
+Soft-deleted cases (`deletedAt` set) are never visible. A case, diary, entry or evidence item that exists but belongs to someone else is reported as **404**, not 403, so ids cannot be probed. Case lists, chat history and evidence are all filtered the same way.
+
+### 8.3 CSRF protection
+
+CSRF checks apply to **POST and PUT** (GET, HEAD and OPTIONS are exempt). They mirror the Node.js backend's double-submit scheme:
+
+| Situation | Rule |
+|---|---|
+| Cookie auth and an `Origin` header | The origin must be listed in `DIARY_ALLOWED_ORIGINS`, else 403 `untrusted_origin`. |
+| A `csrf-token` cookie is present | The `X-CSRF-Token` header must be present, appear once, and equal the decoded cookie (constant-time compare). Duplicates, control characters, commas and bad percent escapes are rejected. |
+| Cookie auth, **no** `csrf-token` cookie, **no** `Origin` | The header `X-CSRF-Protection: 1` is required (for non-browser and legacy clients). |
+| Bearer auth | No origin check. If a `csrf-token` cookie is nevertheless sent, it is validated as above. |
+
+A failed check returns **403** `Request failed CSRF validation.`
+
+### 8.4 CORS
+
+`CORSMiddleware` allows only the origins in `DIARY_ALLOWED_ORIGINS` (none if unset), with credentials, methods `GET, POST, PUT`, and any request header. Every authenticated response carries `Cache-Control: private, no-store`.
+
+---
+
+## 9. API Reference
+
+### 9.1 Base paths
+
+| Prefix | Routes available | Shown in Swagger |
+|---|---|---|
+| `/python/api` | **All** endpoints below | Yes |
+| `/api/python`, `/api` | Everything except `GET /cases` and `GET /case/{case_id}/evidence` | No (gateway aliases) |
+| `/`, `/python`, `/python/health` | Health checks | Yes |
+
+Interactive docs: `http://localhost:8000/docs`. Examples below use `/python/api`.
+
+### 9.2 Endpoint summary
+
+| # | Method | Path | Purpose |
+|---|---|---|---|
+| 1 | GET | `/`, `/python`, `/python/health` | Health (no auth) |
+| 2 | POST | `/process-fir-payload` | Create case + Diary 01, publish PDFs |
+| 3 | GET | `/cases` | Paginated case list of the user |
+| 4 | GET | `/case/{case_id}/diaries` | Diaries of a case |
+| 5 | GET | `/diary/{diary_id}` | One diary with all paragraphs |
+| 6 | GET | `/case/{case_id}/complete-diary` | All diaries as JSON |
+| 7 | GET | `/case/{case_id}/complete-diary/pdf` | Cumulative PDF (rendered now, binary) |
+| 8 | GET | `/download-pdf/{diary_id}` | One diary's PDF (binary) |
+| 9 | POST | `/case/{case_id}/progress` | Add progress (diary chosen automatically) |
+| 10 | POST | `/diary/{diary_id}/progress` | Same, starting from a diary id |
+| 11 | GET | `/diary/{diary_id}/progress` | Progress entries and edit history |
+| 12 | PUT | `/progress/{entry_id}` | Edit an entry of an open diary |
+| 13 | POST | `/diary/{diary_id}/lock` | Lock a diary |
+| 14 | POST | `/diary/{diary_id}/sync-pdf` | Publish PDFs again (recovery) |
+| 15 | POST | `/{case_id}/evidence/upload` | Upload evidence (multipart) |
+| 16 | GET | `/case/{case_id}/evidence` | List evidence of a case |
+| 17 | GET | `/evidence/by-url?url=` | Evidence details by URL |
+| 18 | GET | `/evidence/{evidence_id}/file` | Stream a stored evidence file |
+| 19 | GET | `/evidence/{evidence_id}` | Evidence details by `evidenceId` or `_id` |
+| 20 | POST | `/case/{case_id}/chat-history` | Save a chat message |
+| 21 | GET | `/case/{case_id}/chat-history` | Read chat history |
+| 22 | POST | `/paraphrase` | Rewrite text (Gemini) |
+
+All requests in the examples assume a valid token. With curl:
+
+```bash
+TOKEN="<access token issued by the Node.js backend>"
+curl -H "Authorization: Bearer $TOKEN" http://localhost:8000/python/api/cases
+```
+
+### 9.3 Common error responses
+
+| Status | Meaning |
+|---|---|
+| 400 | Business rule violated (e.g. diary already locked) |
+| 401 | Missing or invalid access token |
+| 403 | CSRF failure, or a locked-diary rule (edit attempt) |
+| 404 | Not found **or** not owned by the caller |
+| 409 | Evidence upload already processed and deleted, or the diary changed during the upload |
+| 413 | Evidence file or batch too large |
+| 422 | Validation error (FastAPI shape: `{"detail": [...]}`) |
+| 500 | Unexpected error: `{"detail": "..."}` |
+| 502 | PDF could not be published (`sync-pdf`, evidence upload) |
+| 503 | Dependency not configured or unavailable (auth settings, storage, Blob, PDF) |
+
+### 9.4 Health
+
+`GET /`, `GET /python`, `GET /python/health`
+
 ```json
 {
-  "fir Number": "FIR-2026/0122",
-  "Police station": "सिगरा",
-  "District": "वाराणसी",
-  "Case Number": "0122/26",
-  "FIR Date": "2026-11-20",
-  "Case type": "CRIMINAL",
-  "Incident Date": "2026-11-19",
-  "Incident location.": "लहुराबीर मार्केट, वाराणसी",
-  "legal section": "धारा 303(2) BNS एवं 3(5) BNS",
-  "Complaint name": "अजय कुमार",
-  "accused persons": ["दीपक शर्मा", "रोहित वर्मा"],
-  "fir Document": "https://example.com/scanned_fir.pdf",
-  "title": "किराना दुकान में चोरी का मामला",
-  "save_to_db": true
+  "service": "IGWA Police Case Diary API",
+  "status": "online",
+  "version": "3.0.0",
+  "database": "connected",
+  "primary_endpoint": "POST /python/api/process-fir-payload",
+  "docs": "/docs"
 }
 ```
 
-**Response (JSON for Flutter App):**
+`database` is `disconnected` if MongoDB does not answer a ping; the endpoint still returns 200.
+
+### 9.5 `POST /process-fir-payload`
+
+Creates the case and Diary 01 and publishes both PDFs.
+
+**Request body** (JSON; camelCase names shown, snake_case and mixed-case variants are also understood by the parser):
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `firNumber` | string | **Yes** | e.g. `675/25` |
+| `policeStation` | string | **Yes** | थाना |
+| `district` | string | **Yes** | जिला |
+| `fIRDate` | string | **Yes** | `DD/MM/YYYY` or `YYYY-MM-DD`. `firDate` is also accepted. |
+| `complaintName` | string | **Yes** | Complainant |
+| `caseNumber` | string | No | If different from the FIR number |
+| `caseType` | string | No | One of the case types in section 12.2; unknown text is mapped by keyword, default `CRIMINAL` |
+| `incidentDate` | string | No | Defaults to the FIR date |
+| `incidentLocation` | string | No | Place of occurrence |
+| `legalSection` | string | No | e.g. `धारा 303(2) BNS` |
+| `accusedPersons` | string[] | No | Empty means `["अज्ञात"]` |
+| `firDocument` | string | No | URL, path or base64 of the FIR document; stored as received |
+| `application` | string | No | Complainant's original application, inserted into paragraph (02) of Diary 01 **exactly as received** (Hindi/English, line breaks, indentation and spacing kept). If it is missing, `null`, empty or whitespace only, nothing is inserted and no substitute is generated. |
+| `title` | string | No | Case title. Default `<station> कांड सं० <FIR> (<sections>)`. |
+| `summary` | string | No | Free text from the frontend, stored on the diary verbatim |
+
+```bash
+curl -X POST http://localhost:8000/python/api/process-fir-payload \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{
+    "firNumber": "675/25",
+    "policeStation": "नगर",
+    "district": "सारण",
+    "fIRDate": "2025-11-20",
+    "caseType": "CRIMINAL",
+    "incidentDate": "2025-11-19",
+    "incidentLocation": "लहुराबीर मार्केट",
+    "legalSection": "धारा 303(2) BNS",
+    "complaintName": "अजय कुमार",
+    "accusedPersons": ["दीपक शर्मा"],
+    "title": "किराना दुकान में चोरी",
+    "summary": "Initial FIR registered."
+  }'
+```
+
+**Response 200**
+
 ```json
 {
   "success": true,
-  "message": "Case metadata saved and case diary generated successfully.",
-  "case_id": "6afff117dc0087193b84fdf9",
-  "diary_id": "6afff117dc0087193b84fdfa",
-  "pdf_download_url": "/python/api/download-pdf/6afff117dc0087193b84fdfa",
-  "download_url": "/python/api/download-pdf/6afff117dc0087193b84fdfa",
+  "message": "Case saved to MongoDB and Case Diary 01 generated successfully.",
+  "case_id": "6b0c0db277098d26f5a3a324",
+  "diary_id": "6b0c0db277098d26f5a3a325",
+  "pdf_download_url": "https://<store>.public.blob.vercel-storage.com/case_diaries/case_diary_675_25_complete_6b0c...-<suffix>.pdf",
+  "download_url": "<same as pdf_download_url>",
+  "diary_pdf_url": "https://<store>.public.blob.vercel-storage.com/case_diaries/case_diary_675_25_6b0c...-<suffix>.pdf",
+  "diary_reused": false,
+  "pdf_status": "current",
   "db_saved": true,
-  "metadata": { ... },
   "case_diary": {
     "diary_number": "01",
-    "entries": [ ... ]
+    "summary": "Initial FIR registered.",
+    "entries": [
+      { "para_number": "(01)", "action_location": "", "content": "आज का कांड दैनिकी लिखना प्रारंभ किया। ..." },
+      { "para_number": "(02)", "action_location": "कांड दैनिकी अवलोकन", "content": "..." }
+    ]
   },
-  "markdown": "## 📜 केस दैनिकी (Case Diary)...",
-  "html": "<!DOCTYPE html>...",
-  "pdf_base64": "JVBERi0xLjQK..."
+  "markdown": "## 📜 केस दैनिकी (Case Diary) ..."
 }
 ```
 
-#### Flutter PDF Download Endpoint:
-* **Endpoint**: `GET /python/api/download-pdf/{diary_id}`
-* The Flutter app uses `pdf_download_url` (e.g. `/python/api/download-pdf/6afff117dc0087193b84fdfa`) to download or render the official court-admissible Form 120A PDF.
-* Retrieves from in-memory cache, persistent disk storage, or reconstructs automatically on-demand from MongoDB.
+Notes:
 
-#### List Diaries for a Case:
-* **Endpoint**: `GET /python/api/case/{case_id}/diaries`
-* Returns all diaries and PDF download URLs for a case.
+- `pdf_download_url` / `download_url` is the **cumulative case PDF**; `diary_pdf_url` is this diary's PDF.
+- **Repeated FIR** (same number, police station and district for this user): nothing is written, `diary_reused` is `true`, and the latest diary is returned.
+- **PDF failure** (case saved): `pdf_status: "failed"`, `pdf_error`, `retry_pdf_url`. Do **not** resubmit; call `retry_pdf_url`.
+- **Database down**: `db_saved: false`, `case_id` and `diary_id` may be null, message ends "(DB save skipped)".
 
-#### Get Diary Details:
-* **Endpoint**: `GET /python/api/diary/{diary_id}`
-* Returns paragraphs and media attachments for a diary.
+### 9.6 `GET /cases?page=1&limit=10`
 
+Active cases of the caller, newest first. `limit` is 1 to 100.
+
+```json
+{
+  "success": true,
+  "statusCode": 200,
+  "data": [{
+    "id": "6b0c20daa2d7ce4569c928bc", "status": "ASSIGNED", "title": "Case 0286/2026",
+    "firNumber": "0286/2026", "firDate": "2026-12-01T00:00:00Z", "firDocument": null,
+    "policeStation": "कसबा", "district": "पूर्णियाँ", "firRegisteredBy": "परीक्षण",
+    "accusedPersons": ["अज्ञात"], "legalSections": ["BNS 303"],
+    "incidentDate": "2026-12-01T00:00:00Z", "incidentLocation": null,
+    "assignedToId": "111111111111111111111111", "assignedAt": "2026-12-01T08:00:00Z",
+    "assignedById": "111111111111111111111111", "casePreview": null,
+    "summary": "Initial scene inspection.", "casePdfUrl": null, "deletedAt": null,
+    "createdAt": "2026-12-01T08:00:00Z", "updatedAt": "2026-12-01T08:00:00Z"
+  }],
+  "meta": { "total": 1, "page": 1, "limit": 10, "totalPages": 1 }
+}
+```
+
+Multilingual fields (`{en, hi, org}`) are flattened (preferring `hi`). `summary` is that of Diary 01. `casePdfUrl` is shown only if it is a Vercel Blob URL.
+
+### 9.7 Diaries
+
+**`GET /case/{case_id}/diaries`**
+
+```json
+{
+  "success": true,
+  "case_id": "6b0c...324",
+  "count": 2,
+  "diaries": [{
+    "diary_id": "6b0c...325", "case_id": "6b0c...324",
+    "diary_no": 1, "diary_number": "01", "diary_date": "20/11/25",
+    "summary": "Initial FIR registered.",
+    "status": "LOCKED", "is_locked": true, "locked_at": "2025-11-20T12:30:00",
+    "entry_count": 3, "para_range": "(01) - (03)",
+    "pdf_url": "https://....pdf", "download_url": "https://....pdf", "pdf_status": "current",
+    "created_at": "...", "updated_at": "..."
+  }],
+  "case_pdf_url": "https://....pdf",
+  "case_pdf_status": "current"
+}
+```
+
+`pdf_url` is `null` and `pdf_status` is `outdated` while the stored PDF does not match the latest content. Call `sync-pdf` (or make a change) to refresh it.
+
+**`GET /diary/{diary_id}`** returns the same header fields plus `locking_signature`, `pdf_download_url`, `case_pdf_url` and an `entries` array:
+
+```json
+{
+  "entry_id": "...", "diary_id": "...", "case_id": "...",
+  "entry_number": 2, "para_number": "(02)",
+  "action_location": "कांड दैनिकी अवलोकन",
+  "activity_date": "20/11/25", "activity_time": "14:30:05",
+  "content": "...", "category": "DIARY_RECORD",
+  "evidence_ids": [], "supported_urls": [],
+  "created_by": "111111111111111111111111", "created_at": "...", "updated_at": "..."
+}
+```
+
+**`GET /case/{case_id}/complete-diary`** returns `total_diaries`, `pdf_url` (a relative link to the endpoint below), `case_pdf_url`, `case_pdf_status` and a `diaries` array in diary-number order. Each diary has `diary_id`, `summary`, the diary fields and entries with `evidence_refs` (evidence links resolved to fresh URLs, previews removed). 404 if the case has no diaries.
+
+**`GET /case/{case_id}/complete-diary/pdf`** renders and returns the cumulative PDF (`application/pdf`, attachment). It always renders now (reusing the stored final pages of locked diaries); 503 if rendering fails.
+
+**`GET /download-pdf/{diary_id}`** returns one diary's PDF. Lookup order: in-memory cache, disk cache `output/diaries/<diary_id>.v3.pdf`, then the final PDF of a locked diary from Blob, otherwise a fresh render from the stored data. 503 with a `retry` hint if it cannot be produced.
+
+### 9.8 Progress
+
+**`POST /case/{case_id}/progress`**
+
+```bash
+curl -X POST http://localhost:8000/python/api/case/$CASE_ID/progress \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"progress": "घटनास्थल पर CCTV फुटेज की खोजबीन की गई।"}'
+```
+
+Only `progress` is accepted (non-blank). The date and time come from the server clock in `Asia/Kolkata`; the title comes from Gemini.
+
+```json
+{
+  "success": true,
+  "message": "Investigation progress recorded.",
+  "entry_id": "6b0c0db277098d26f5a3a327",
+  "diary_id": "6b0c0db277098d26f5a3a325",
+  "case_id": "6b0c0db277098d26f5a3a324",
+  "title": "CCTV फुटेज की खोजबीन",
+  "para_number": "(05)",
+  "diary_number": "02",
+  "diary_date": "30/11/26",
+  "activity_date": "29/11/26",
+  "activity_time": "14:30:05",
+  "created_at": "2026-11-29T09:00:05.123000",
+  "pdf_download_url": "https://....pdf",
+  "download_url": "https://....pdf",
+  "diary_pdf_url": "https://....pdf",
+  "pdf_status": "current"
+}
+```
+
+If today's diary is locked, the entry goes to the next date's diary (note `diary_date` above differs from `activity_date`). If the PDFs cannot be published, `pdf_status` is `failed` with `pdf_error` and `retry_pdf_url`; the progress **is saved**, so never resubmit it.
+
+**`POST /diary/{diary_id}/progress`** takes the same body and behaves the same, using that diary's case. The entry may land in a different diary than `diary_id`; read `diary_id` in the response.
+
+**`GET /diary/{diary_id}/progress`** lists entries with `description`, `activity_date`, `activity_time`, `evidence_ids`, `supported_urls` and the full `history` array, plus `is_locked` and `count`.
+
+**`PUT /progress/{entry_id}`** edits an entry of an **open** diary. All fields are optional.
+
+```json
+{
+  "description": "Corrected text",
+  "action_location": "घटनास्थल निरीक्षण",
+  "activity_date": "29/11/26",
+  "activity_time": "15:00:00",
+  "evidence_ids": ["675/25-EVE-01"],
+  "reason": "Typing mistake"
+}
+```
+
+Returns `{"success": true, "message": "Progress entry updated.", "entry": {...}, ...pdf fields}`. Errors: 403 if the diary is locked or the entry is an evidence-upload paragraph, 404 if the entry does not exist. The previous and new text are appended to the entry's `history`. (`updated_by` in the schema is ignored; the token's user is recorded.)
+
+### 9.9 Locking
+
+**`POST /diary/{diary_id}/lock`**, optional body `{"signature_data": "<text, hash or base64 PNG>"}`.
+
+```json
+{
+  "success": true,
+  "message": "Case Diary locked successfully.",
+  "diary_id": "6b0c...325",
+  "is_locked": true,
+  "status": "LOCKED",
+  "locked_at": "2026-11-29T12:30:00",
+  "locking_signature": {
+    "officerId": "111111111111111111111111",
+    "officerName": "...", "officerRank": "पु०अ०नि०",
+    "signatureData": "", "signedAt": "2026-11-29T12:30:00", "remarks": ""
+  },
+  "pdf_download_url": "https://....pdf", "diary_pdf_url": "https://....pdf", "pdf_status": "current"
+}
+```
+
+Locking an already locked diary returns **400** and changes nothing. See section 13.
+
+### 9.10 `POST /diary/{diary_id}/sync-pdf`
+
+Recovery for `pdf_status` = `failed` or `outdated`. No body. Publishes the cumulative and diary PDFs without touching content; PDFs that are already current are returned without a new upload.
+
+```json
+{ "success": true, "diary_id": "6b0c...325", "pdf_download_url": "...", "diary_pdf_url": "...", "pdf_status": "current" }
+```
+
+Returns **502** with the reason if publishing fails; it is safe to call again.
+
+### 9.11 Evidence
+
+**`POST /{case_id}/evidence/upload`** (multipart form)
+
+| Form field | Required | Notes |
+|---|---|---|
+| `files` | Yes | 1 to 10 files; repeat the field |
+| `evidence_category` | Yes | One per file, **same order**: `PHOTOGRAPH`, `PDF_REPORT`, `DOCUMENT`, `VIDEO`, `AUDIO`, `OTHER` |
+| `description` | No | Up to 2000 characters, applied to all files in the request |
+
+```bash
+curl -X POST http://localhost:8000/python/api/$CASE_ID/evidence/upload \
+  -H "Authorization: Bearer $TOKEN" \
+  -F "files=@scene.jpg" -F "files=@report.pdf" \
+  -F "evidence_category=PHOTOGRAPH" -F "evidence_category=PDF_REPORT" \
+  -F "description=Scene inspection"
+```
+
+```json
+{
+  "success": true,
+  "message": "Evidence uploaded successfully",
+  "case_id": "6b0c...324", "diary_id": "6b0c...325", "diary_no": 1, "diary_date": "29/11/26",
+  "count": 2,
+  "evidence": [{
+    "_id": "6b0c...", "caseId": "6b0c...324", "firNumber": "675/25",
+    "evidenceNo": 1, "evidenceId": "675/25-EVE-01", "evidenceCategory": "PHOTOGRAPH",
+    "description": "Scene inspection",
+    "originalFilename": "scene.jpg", "storedFilename": "675/25-EVE-01.jpg",
+    "fileSize": 182044, "mimeType": "image/jpeg",
+    "uploadedById": "1111...", "uploadedBy": "1111...",
+    "createdAt": "...", "updatedAt": "...", "uploadedAt": "...", "deletedAt": null,
+    "diaryId": "6b0c...325", "paragraphNo": 4,
+    "url": "https://<store>.public.blob.vercel-storage.com/evidences/<case>/<name>-<suffix>.jpg"
+  }],
+  "pdf_download_url": "https://....pdf", "diary_pdf_url": "https://....pdf", "pdf_status": "current"
+}
+```
+
+If the evidence is saved but the PDFs cannot be published, the status is **502**, `success` is `false`, the evidence list is still returned, the URLs are `null` and `retry_pdf_url` is set. **Repeat the identical request** (same files, same order, same description) to continue: it is recognised and not stored twice.
+
+Other statuses: 404 case not found, 409, 413 (over 50 MB per file or 100 MB per batch), 422 (bad type, extension mismatch, empty file, category count mismatch), 503 (storage or `BASE_URL` not available).
+
+**`GET /case/{case_id}/evidence`**: `{"success": true, "case_id": "...", "count": n, "evidence": [...]}` in evidence-number order, across all diaries (including locked).
+
+**`GET /evidence/{evidence_id}`** and **`/evidence/by-url?url=`** return `{"success": true, "evidence": {...}}` with all stored fields except internal ones (`localPath`, `blobUrl`, batch keys). `evidence_id` may be the custom `evidenceId` or the MongoDB `_id`; an optional `?case_id=` narrows the search.
+
+**`GET /evidence/{evidence_id}/file`** streams the local copy of the file with `Cache-Control: private, no-store` and `X-Content-Type-Options: nosniff`. PDFs, images, audio and video open inline; other types download. 404 if the local file is gone.
+
+### 9.12 Chat history
+
+**`POST /case/{case_id}/chat-history`**
+
+```json
+{ "role": "user", "content": "What is the next step?", "diary_id": null, "metadata": {} }
+```
+
+Returns `{"success": true, "message_id": "...", "record": {...}}`. If `diary_id` is given it must belong to the case. The user comes from the token (the `user_id` in the schema is ignored).
+
+**`GET /case/{case_id}/chat-history?limit=100`**: the caller's messages for the case, oldest first (`limit` 1 to 500). Returns `{"success", "case_id", "count", "history"}`.
+
+### 9.13 `POST /paraphrase`
+
+```bash
+curl -X POST http://localhost:8000/python/api/paraphrase \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"text": "ghatna sthal par jaake dekha gaya"}'
+```
+
+```json
+{ "success": true, "data": { "paraphrased_text": "..." } }
+```
+
+`text` is 1 to 5000 characters. The service keeps the language and script, adds no facts, and treats instructions inside the text as plain text. Stateless: no database access, and the text is neither stored nor logged; validation errors never echo it back. Errors: 422 invalid input, 429 Gemini rate limit, 502 invalid model output, 503 not configured or unavailable (only Gemini is supported), 504 timeout.
 
 ---
 
+## 10. MongoDB Collections and Relationships
 
-### Option 1: Direct Python SDK (3 Lines of Code)
+Database `Igwa` (override with `MONGODB_DB_NAME`). There is no schema validation: shapes are kept by this code and by the NestJS backend. See [`DATABASE_ANALYSIS.md`](DATABASE_ANALYSIS.md) for a review of the live data.
+
+### 10.1 Collections used by this service
+
+| Collection | Written by | Contents |
+|---|---|---|
+| `cases` | this service | One document per FIR |
+| `case_diaries` | this service | One document per date-wise diary |
+| `case_diary_entries` | this service | Paragraphs of a diary |
+| `evidences` | this service | Metadata of uploaded files |
+| `chat_histories` | this service | Chat messages per case and user |
+| `users` | Node.js | Read only, to find the officer's name when locking |
+
+Other collections in the database (`user_profiles`, `otps`, `conversations`, `messages`, `feedbacks`) belong to the Node.js backend.
+
+### 10.2 Relationships
+
+```mermaid
+erDiagram
+    users ||--o{ cases : "createdById, assignedToId"
+    cases ||--o{ case_diaries : "caseId"
+    case_diaries ||--o{ case_diary_entries : "caseDiaryId"
+    cases ||--o{ case_diary_entries : "caseId"
+    cases ||--o{ evidences : "caseId"
+    case_diaries ||--o{ evidences : "diaryId"
+    case_diary_entries }o--o{ evidences : "evidenceIds"
+    cases ||--o{ chat_histories : "caseId"
+```
+
+Ids are stored both as strings (`caseId`, `caseDiaryId`) and, for the Mongoose references, as ObjectIds (`case`, `caseDiary`, `assignedTo`, ...). Nothing is enforced by the database; the application keeps it consistent.
+
+### 10.3 `cases`
+
+| Field | Type | Notes |
+|---|---|---|
+| `_id` | ObjectId | `case_id` |
+| `status` | string | `ASSIGNED` (initial), `UNDER_INVESTIGATION`, `CHARGE_SHEET_FILED`, `CLOSED` |
+| `caseType` | string | Enum, see section 12.2 |
+| `title`, `policeStation`, `district`, `firRegisteredBy`, `incidentLocation`, `casePreview` | `{en, hi, org}` | Multilingual objects |
+| `accusedPersons` | `{en: [], hi: [], org: []}` | |
+| `firNumber` | string | |
+| `firDate`, `incidentDate` | Date | |
+| `legalSections` | string | As received |
+| `firDocument` | string / null | |
+| `createdById`, `assignedToId`, `assignedById` | string | Owner and assignment (user ids) |
+| `assignedTo`, `assignedBy` | ObjectId | Same ids as ObjectIds |
+| `assignedAt`, `createdAt`, `updatedAt` | Date | UTC |
+| `deletedAt` | Date / null | Soft delete |
+| `rawFirMetadata` | object | Full parsed `FIRMetadata` (used to rebuild the diary and PDF) |
+| `casePdfUrl`, `casePdfFingerprint`, `supersededCasePdfUrls` | | Bookkeeping of the cumulative PDF |
+| `evidenceSequence` | int | Last evidence number issued (never reused) |
+| `__v` | int | Mongoose version key |
+
+### 10.4 `case_diaries`
+
+| Field | Notes |
+|---|---|
+| `_id`, `caseId`, `case` | Ids |
+| `diaryNo` (int), `diaryDate` (`DD/MM/YY`) | One open diary per case and date |
+| `summary` | Stored verbatim from the payload (Diary 01) |
+| `openingStatement` | `{en, hi, org}` |
+| `isLocked`, `status` (`OPEN` / `LOCKED`), `lockedAt`, `lockedById`, `lockingSignature` | Lock state; signature is `{officerId, officerName, officerRank, signatureData, signedAt, remarks}` |
+| `auditLog[]` | `{action, timestamp, userId, details}` e.g. `DIARY_CREATED`, `DIARY_LOCKED` |
+| `contentRevision`, `pdfRevision` | A PDF is current only if the two are equal |
+| `pdfUrl`, `downloadUrl`, `supersededPdfUrls`, `pdfPath` | Published PDF and older versions awaiting clean-up |
+| `createdById`, `createdByUser`, `deletedAt`, `createdAt`, `updatedAt`, `__v` | |
+
+### 10.5 `case_diary_entries`
+
+| Field | Notes |
+|---|---|
+| `caseId`, `caseDiaryId`, `caseDiary` | Ids |
+| `entryNumber` (per diary), `paraNumber` (`(01)`, per **case**) | |
+| `entryText` | `{en, hi, org}`; the Hindi value is what is displayed |
+| `title`, `actionLocation` | Left-column label; progress entries use the Gemini title |
+| `activityDate` (`DD/MM/YY`), `activityTime` (`HH:MM:SS`) | |
+| `category` | `DIARY_RECORD` or `EVIDENCE` |
+| `evidenceUpload` | `true` for paragraphs created by an upload |
+| `evidenceIds[]`, `supportedUrls[]` | `{evidenceId, url, type, filename, description}` |
+| `history[]` | `CREATED`, `UPDATED`, `CREATED_ON_LOCK` records (`CONSOLIDATED_UPDATE` exists only in diaries written before progress stopped being merged into paragraph (02)) |
+| `createdById`, `updatedById`, `deletedAt`, `createdAt`, `updatedAt`, `__v` | |
+
+### 10.6 `evidences`
+
+`_id`, `caseId`, `firNumber`, `evidenceNo`, `evidenceId` (`<FIR>-EVE-NN`), `category` / `evidenceCategory`, `description`, `status`, `originalFilename`, `storedFilename`, `fileSize` / `sizeBytes`, `mimeType`, `sha256`, `localPath`, `storageKey`, `blobUrl`, `url` / `fileUrl`, `uploadedById` / `uploadedBy`, `diaryId`, `entryId`, `paragraphNo`, `uploadBatchKey`, `uploadBatchIndex`, timestamps, `deletedAt`.
+
+Unique indexes, created on first use:
+
+- `case_evidence_number`: `(caseId, evidenceNo)`
+- `case_evidence_upload_batch`: `(caseId, uploadedById, uploadBatchKey, uploadBatchIndex)`
+
+### 10.7 `chat_histories`
+
+`_id`, `caseId`, `userId`, `diaryId`, `role`, `content`, `metadata`, `createdAt`.
+
+### 10.8 Connection settings
+
+`pymongo.MongoClient` with `serverSelectionTimeoutMS=5000`, `connectTimeoutMS=5000`, `socketTimeoutMS=10000`, `maxPoolSize=50`, `minPoolSize=5`. One client is shared by the process.
+
+---
+
+## 11. OCR Payload Processing, AI Models and Fallbacks
+
+The OCR itself happens **in the mobile app / OCR team's pipeline**. This service receives the already extracted metadata fields.
+
+### 11.1 Payload parsing
+
+`models.parse_fir_metadata_from_dict` turns the payload into the internal `FIRMetadata`. It is tolerant: keys are normalised (case, spaces, dots, underscores), values may be nested under `metadata`, `fir_metadata`, `ocr_metadata`, `ocr_result`, `data` or `payload`, and the application is taken as received. Nothing is generated when it is absent. No AI is involved in this path.
+
+### 11.2 Where AI is used
+
+| Feature | Model | Failure behaviour |
+|---|---|---|
+| Progress title (`POST .../progress`) | Gemini, `generateContent`, `temperature 0.2`, max 30 tokens, 25 s timeout | **Fallback title** (fixed Hindi text). Never fails the request. |
+| Paraphrase (`POST /paraphrase`) | Gemini, JSON output | **No fallback text.** A clear 429/502/503/504 is returned. |
+| FIR text extraction (`extract_metadata()` library function only) | Gemini / OpenAI / Groq / OpenRouter | Falls back to the rule-based `FIRExtractor` (regex), transparently. **Not called by any API endpoint.** |
+
+Model selection: `LLM_MODEL` if set, else `gemini-1.5-flash` (Gemini), `llama-3.3-70b-versatile` (Groq) or `gpt-4o-mini` (others). The provider comes from `LLM_PROVIDER`, or is guessed from which key is set (`AIza...` means Gemini, `gsk_...` means Groq). Keys are never logged; the Gemini key travels in the request URL, so do not enable HTTP-level debug logging in production.
+
+### 11.3 Library usage
 
 ```python
-from igwa_diary import generate_case_diary, get_diary_markdown, get_diary_pdf, get_diary_html
+from igwa_diary import generate_case_diary, get_diary_markdown, get_diary_pdf
 
-# 1. Jo OCR text mila use pass karo:
-diary = generate_case_diary(raw_ocr_text)
-
-# 2. Chatbot me dikhane ke liye (Markdown 2-Column Table):
-chatbot_message = get_diary_markdown(diary)
-
-# 3. Official Court Form 120A PDF generate karo (100% connected Hindi typography):
-get_diary_pdf(diary, output_path="output/case_diary.pdf")
+diary = generate_case_diary(raw_fir_text)        # LLM first, rule-based fallback
+print(get_diary_markdown(diary))
+get_diary_pdf(diary, output_path="output/case_diary.pdf")   # needs Chromium
 ```
 
 ---
 
-### Option 2: REST API Endpoints (For Chatbot & OCR Team)
+## 12. Case Management and Diary Lifecycle
 
-Start the server:
-```bash
-python3 run_server.py
-```
-* **Swagger Interactive Docs**: `http://localhost:8000/docs`
-* **Health Check**: `http://localhost:8000/`
+### 12.1 Case creation rules
 
-#### 1. Download Official PDF (Direct Binary Download)
-* **Endpoint**: `POST /api/generate-pdf`
-* **Request**:
-```bash
-curl -X POST "http://localhost:8000/api/generate-pdf" \
-     -H "Content-Type: application/json" \
-     -d '{
-       "fir_text": "सेवा में, थाना प्रभारी, गोरियाकोठी थाना, जिला – सिवान...",
-       "evidence_images": ["https://example.com/weapon.jpg", "data:image/png;base64,..."]
-     }' \
-     --output "case_diary_120a.pdf"
-```
-* **Response**: Returns binary `application/pdf` ready to save, view, or send via WhatsApp/Chatbot.
+- A case is identified by **FIR number + police station + district** for the same user. Station and district are compared after normalisation (the word "थाना" and whitespace are ignored), because FIR numbers repeat between stations.
+- Submitting the same FIR again never creates a second case or a second Diary 01. The latest diary is returned with `diary_reused: true`.
+- Creation is serialised in-process (one lock for FIR creation, one lock per case for diary writes).
+- Diary 01 has two paragraphs: `(01)` the investigator takes charge, and `(02)` the case introduction "कांड दैनिकी अवलोकन" built from verified metadata, followed, when one was received, by the heading `वादी द्वारा प्रस्तुत मूल लिखित आवेदन का विवरण निम्न प्रकार है :-` and the original application. Nothing is invented (no inspections, raids, arrests, and no substitute application). Paragraph (02) is a source document: the Progress API, evidence uploads, locking and PDF regeneration never change it.
 
-#### 2. Generate Diary JSON + Markdown (One-Shot Endpoint)
-* **Endpoint**: `POST /api/generate-from-fir`
-* **Request**:
-```bash
-curl -X POST "http://localhost:8000/api/generate-from-fir" \
-     -H "Content-Type: application/json" \
-     -d '{"fir_text": "प्रथम इत्तिला रिपोर्ट सं०: 46/23\nथाना: डुमरिया..."}'
-```
-* **Response**:
-```json
-{
-  "success": true,
-  "message": "Case diary generated successfully.",
-  "metadata": {
-    "police_station": "गोरियाकोठी",
-    "district": "सिवान",
-    "fir_number": "[कांड सं०]",
-    "fir_date": "01/10/2025",
-    "acts_and_sections": "318(4)/316(2)/61(2)/3(5) BNS [IPC equivalent: 420/406/120B/34]"
-  },
-  "case_diary": {
-    "diary_number": "01",
-    "entries": [ ... ]
-  },
-  "markdown": "## 📜 केस दैनिकी (Case Diary)...",
-  "html": "<!DOCTYPE html>..."
-}
+### 12.2 Case types
+
+`CRIMINAL`, `CYBER_CRIME`, `FINANCIAL_FRAUD`, `CORRUPTION_BRIBERY`, `NARCOTICS`, `DOMESTIC_VIOLENCE`, `CIVIL`, `COMMERCIAL_DISPUTE`, `BREACH_OF_CONTRACT`, `PROPERTY_DISPUTE`, `DEBT_RECOVERY`, `INTELLECTUAL_PROPERTY`, `REGULATORY_COMPLIANCE`, `DATA_PRIVACY_BREACH`, `ANTITRUST_COMPETITION`, `ENVIRONMENTAL_VIOLATION`, `TAXATION_CUSTOMS`, `EMPLOYMENT_DISPUTE`, `WORKPLACE_HARASSMENT`, `WAGE_AND_HOUR`, `CONSUMER_PROTECTION`, `FAMILY_AND_MATRIMONIAL`, `ARBITRATION_MEDIATION`, `INSOLVENCY_BANKRUPTCY`, `OTHER`.
+
+### 12.3 Diary state machine
+
+```mermaid
+stateDiagram-v2
+    [*] --> OPEN: diary created (Diary 01 or first work on a new date)
+    OPEN --> OPEN: progress, evidence, edit
+    OPEN --> LOCKED: POST /diary/id/lock
+    LOCKED --> LOCKED: read only, PDF reused as is
+    LOCKED --> [*]
 ```
 
-#### 3. Extract Metadata Only
-* **Endpoint**: `POST /api/extract-metadata`
-* **Request**: `{"fir_text": "..."}`
+### 12.4 Which diary receives new work
 
-#### 4. BNS / BNSS Statutory Crosswalk
-* **Endpoint**: `GET /api/bns-crosswalk?acts=379/411`
-* **Response**: IPC to BNS 2023 statutory mapping & legal procedure guidance.
+`get_or_create_diary_for_date(case, date)`:
+
+1. Find the diary of that date (`DD/MM/YY`, IST). If it is **OPEN**, use it.
+2. If that date's diary is **LOCKED**, repeat for the next date, and so on.
+3. If the date has no diary, create one with the next `diaryNo` (max + 1). Diaries after the first start with the paragraph "आज का कांड दैनिकी लिखना प्रारंभ किया ... केस दैनिकी संख्या -NN दिनांक -DD/MM/YY को समर्पित किया।".
+
+### 12.5 Paragraph numbering
+
+`paraNumber` runs **continuously through all diaries of a case**: Diary 02 continues where Diary 01 stopped, and numbers are never reused. An open diary that has not been closed yet has one number reserved for its closing paragraph, so the lock never collides with another diary's numbers.
+
+Every progress entry and every evidence file is a **separate paragraph** with its own number, date and time. Progress is never appended to an existing paragraph, in particular not to (02). Diary 01 is therefore `(01)` opening, `(02)` introduction + application, `(03)` onward progress, evidence and the closing statement.
 
 ---
 
-## ⚙️ Environment Variables (`.env`)
+## 13. Progress Tracking and Diary Locking
 
-Copy `.env.example` to `.env`:
-```bash
-cp .env.example .env
-```
+### 13.1 Adding progress
 
-| Variable | Description | Default |
-| :--- | :--- | :--- |
-| `LLM_PROVIDER` | LLM service: `gemini`, `openai`, `groq`, `openrouter` | `gemini` |
-| `LLM_API_KEY` | Primary API Key for LLM semantic parsing | Optional (falls back to regex) |
-| `GEMINI_API_KEY` | Google Gemini API Key | Optional |
-| `OPENAI_API_KEY` | OpenAI API Key | Optional |
-| `GROQ_API_KEY` | Groq Llama-3 API Key | Optional |
-| `HOST` | API host address | `0.0.0.0` |
-| `PORT` | API port | `8000` |
+1. Validate the text (not blank) and the caller's access to the case.
+2. Read the clock in `Asia/Kolkata`: `activity_date` (`DD/MM/YY`) and `activity_time` (`HH:MM:SS`).
+3. Ask Gemini for a short Hindi title (stored once; fallback text if unavailable).
+4. Under the per-case lock, pick or create the diary, assign the next paragraph number, insert the entry with a `CREATED` history record and bump the diary's `contentRevision`.
+5. Publish the diary PDF and the cumulative PDF.
+
+### 13.2 Editing
+
+Only **progress entries** (created through the Progress API) of an **open** diary can be edited. The opening paragraph, the introduction with the application (02), closing statements and evidence-upload paragraphs are protected and return 403. There is no endpoint that deletes entries. Every edit appends `{action: "UPDATED", previousText, newText, reason, userId, timestamp}` to the entry's `history`.
+
+### 13.3 Locking
+
+`lock_diary_in_mongodb` does the following under the case lock:
+
+1. Atomically flips `isLocked` from false to true. A second request loses the race and gets **400** "already LOCKED".
+2. Reads the officer's name from `users` (`firstName`, `lastName`); falls back to "अनुसंधानकर्ता". The rank is the fixed default `पु०अ०नि०`.
+3. Stores `lockingSignature` (including `signatureData` exactly as sent), adds a `DIARY_LOCKED` audit record.
+4. Appends the closing paragraph **`आज का कांड दैनिकी लिखना बंद किया। अनुसंधान जारी है।`** exactly once.
+5. If step 4 fails, the lock is rolled back completely and the error is returned.
+6. Publishes the final PDFs. If only the upload fails, the diary **stays locked**; use `retry_pdf_url`.
+
+A locked diary is never modified. Its published PDF is final: it is served as is and copied into the cumulative PDF instead of being re-rendered. A PNG signature sent as base64 or a data URL is drawn on the form; an empty signature leaves no blank space.
 
 ---
 
-## 🧪 Unit & Integration Tests
+## 14. Evidence Upload, Management and Storage
+
+### 14.1 Allowed files
+
+| Category | Extensions | Signature check |
+|---|---|---|
+| `PHOTOGRAPH` | jpg, jpeg, png, webp, heic, heif, bmp | Decoded by Pillow, max 40 megapixels |
+| `PDF_REPORT` | pdf | `%PDF-` header and `startxref` / `%%EOF` trailer |
+| `DOCUMENT` | doc, docx | OLE `WordDocument` stream / Office Open XML main part |
+| `VIDEO` | mp4, mov, avi, mkv, webm, m4v, 3gp | Container structure and a video track |
+| `AUDIO` | mp3, wav, aac, m4a, ogg, flac, amr | Frame / container header |
+| `OTHER` | txt | UTF-8 text without control characters |
+
+Limits: **10 files** per request, **50 MB** per file, **100 MB** per request, description up to 2000 characters. The declared MIME type must match the extension (or be empty / `application/octet-stream`). One invalid file rejects the whole request, and the error names the file (`files[2]: ...`).
+
+### 14.2 Processing
+
+```mermaid
+flowchart TD
+    A["Validate all files<br/>extension, MIME, signature, size"] --> B["Compute batch key<br/>SHA-256 of names, hashes, description"]
+    B --> C{"Batch key already stored?"}
+    C -- yes --> H["Reuse stored records, skip to PDFs"]
+    C -- no --> D["Reserve evidence numbers on the case"]
+    D --> E["Write local copy output/evidence/case_id/"]
+    E --> F["Upload original to Vercel Blob<br/>public, random suffix"]
+    F --> G["One MongoDB transaction:<br/>evidences + diary paragraphs + revision"]
+    G --> H
+    H --> I["Publish diary PDF and case PDF"]
+    F -. "any failure" .-> X["Delete staged Blob and local files"]
+```
+
+- **Numbering:** `evidenceNo` comes from `cases.evidenceSequence`, which only grows, so numbers are not reused even after a failed upload. The id is `<FIR>-EVE-NN`.
+- **Idempotent retries:** the batch key is derived from content, so repeating a request (for example after a 502) does not duplicate files.
+- **Diary placement:** the files go into the diary of the upload date (IST) following the open/locked rules of section 12.4. Each file becomes one paragraph with a fixed Hindi statement per category (e.g. "प्राप्त छायाचित्र को डिजिटल रूप में सुरक्षित कर लिया गया है।"). Photographs also get an upright PNG preview (max 1200 px) for the PDF; originals are never altered.
+- **Transaction:** evidence records, paragraphs and the diary revision are committed together with `w=majority`; the diary must not have changed meanwhile (else 409, retry).
+- **Clean-up:** if anything fails before commit, staged Blobs and local files are removed.
+
+### 14.3 Storage locations
+
+| What | Where |
+|---|---|
+| Original file | Vercel Blob `evidences/<case_id>/<name>-<suffix>.<ext>` in the store of `BLOB_READ_WRITE_TOKEN` (public store; the random suffix makes the URL unguessable but anyone with the link can read it) |
+| Local copy | `output/evidence/<case_id>/` (directory mode 0700). Served by `GET /evidence/{id}/file` after an ownership check. |
+| Older evidence in a private store | Returned as short-lived (5 minutes) signed links, needs `EVIDENCE_BLOB_READ_WRITE_TOKEN` |
+
+Evidence has no delete endpoint; `deletedAt` is honoured by all queries if set by other tools.
+
+---
+
+## 15. PDF Generation and Vercel Blob Integration
+
+### 15.1 Rendering
+
+- One renderer for everything: headless Chromium prints `templates/form_120a_paged.html` to A4 with the embedded fonts in `assets/fonts`. No network is used.
+- The template paginates the form in the browser and writes a **title marker** when every page, font and image has loaded. `pdf_formatter` reads the PDF title and **rejects** the file unless the marker matches the real page count. A half-finished layout is therefore never published.
+- Chromium is started with `--headless --no-sandbox --disable-gpu --disable-dev-shm-usage`, a private temporary profile and `--virtual-time-budget=30000`. `PDF_RENDER_TIMEOUT` (default 60 s) limits one run.
+- **Application line breaks (display only).** Scanned (OCR) applications carry a hard line break at the end of every scanned line. While rendering, `application_text.reflow_application` replaces the breaks *inside running paragraphs* with spaces, so the text wraps to the full width of the right column. Breaks are kept after sentence endings (`।` `.` `?` `!` `:` `;` `-`), blank lines (paragraph breaks), indented lines, list items (`1.`, `(2)`, `क)`, `-`), and salutation / subject / closing / label lines (`सेवा में`, `विषय`, `भवदीय`, `Subject`, `Yours`, `Date:` ...). A break is replaced only when the previous line is at least 80% of the application's longest line (and 30+ characters); in any doubt it is kept, and text whose lines are already over 160 characters is left alone. Only whitespace changes, with no AI. The stored application (MongoDB, JSON responses, Markdown) is never changed, other paragraphs are never reflowed, and the CSS `white-space: pre-wrap` is unchanged.
+- Every diary starts on a new page in the cumulative PDF. Parts are joined with `pypdf` (`merge_pdfs`).
+- There is **no fallback renderer.** If rendering fails, nothing is published and the API reports `pdf_status: "failed"`.
+
+### 15.2 Two PDFs, one rule: "current"
+
+| PDF | Stored on | Blob folder | Name |
+|---|---|---|---|
+| Diary PDF | `case_diaries.pdfUrl` | `case_diaries/` | `case_diary_<FIR>_<diary_id>-<suffix>.pdf` |
+| Cumulative case PDF | `cases.casePdfUrl` | `case_diaries/` | `case_diary_<FIR>_complete_<case_id>-<suffix>.pdf` |
+
+A diary PDF is **current** when `pdfRevision == contentRevision`. Every content change increments `contentRevision`; publishing sets `pdfRevision`. The case PDF is current when its stored fingerprint of all diaries matches. A stale PDF is reported as `pdf_status: "outdated"` with a `null` URL, and is republished only when needed, so repeated calls cost nothing.
+
+### 15.3 Publishing algorithm (`publisher.py`)
+
+1. Take a per-record lock (waits up to 120 s, else "Another PDF upload ... still running").
+2. If the stored PDF is current, return it.
+3. Render, check the bytes start with `%PDF`, upload to Blob with up to **3 attempts** (`UPLOAD_RETRIES = 2`) and `cache-control max-age = 60`.
+4. Save the URL **only if** the content did not change meanwhile; otherwise delete the new upload and repeat (up to 3 rounds).
+5. The cumulative PDF copies the stored final pages of locked diaries and renders only the others (`render_case_pdf`), so a locked diary's pages never change.
+6. Delete superseded versions from Blob (only inside `/case_diaries/`, never evidence). Failures stay queued for the next publish.
+
+The diary is published first so the cumulative PDF can copy a freshly locked diary's final pages.
+
+### 15.4 Blob client (`storage.py`)
+
+- Upload: `PUT https://blob.vercel-storage.com/<folder>/<name>` with `x-add-random-suffix: 1`. Timeout 15 s per attempt.
+- Delete: `POST https://vercel.com/api/blob/delete` (5 s, one retry).
+- Retries use exponential back-off from 0.5 s for HTTP 408, 429, 500, 502, 503, 504 and network errors. Other 4xx are not retried.
+- Blob URLs are never logged; neither is the token.
+
+### 15.5 In-process cache
+
+`GET /download-pdf/{diary_id}` keeps PDFs in memory (`GENERATED_PDFS`) and on disk (`output/diaries/<id>.v3.pdf`). A change to the diary clears both, and a generation counter stops a slow render that started before the change from being cached afterwards. The `.v3` suffix retired files made by older renderers.
+
+---
+
+## 16. Error Handling, Retries and Logging
+
+### 16.1 Principles
+
+- **Save first, publish after.** Once the change is saved, a PDF problem never turns the response into an error that would invite a duplicate submission. The response returns `pdf_status: "failed"`, `pdf_error` and `retry_pdf_url` (`/python/api/diary/{id}/sync-pdf`). Evidence upload is the exception: it answers 502 but includes the saved evidence.
+- **Everything is retry-safe:** FIR intake (reuses the diary), evidence (batch key), `sync-pdf` (publishes only what is outdated).
+- **Concurrency:** per-process locks serialise writes per case and per published record; MongoDB filters on `contentRevision` and `isLocked` guard the rest. **These locks are in-process**: run a single worker per deployment, or add external locking before scaling out (section 21).
+
+### 16.2 Retry summary
+
+| Operation | Retries |
+|---|---|
+| Blob PDF upload | 3 attempts, exponential back-off |
+| Blob download of a final PDF | 3 attempts |
+| Blob delete | 2 attempts |
+| Signed link request (private evidence) | none for GET, 2 attempts for the POST |
+| Publish after a concurrent change | up to 3 rounds |
+| Gemini title / paraphrase | none (title has a fallback; paraphrase reports the error) |
+| MongoDB | driver defaults, 5 s server selection |
+
+### 16.3 Logging
+
+The code uses the standard `logging` module with loggers `igwa_diary.api`, `.auth`, `.database`, `.publisher`, `.storage`, `.pdf_formatter`. The app does not configure handlers, so Uvicorn's output and Python's default WARNING level apply. To see INFO messages run Uvicorn with `--log-level info` and configure logging in your launcher.
+
+- Authentication failures log a reason code (`expired_access_token`, `invalid_signature`, `token_type_mismatch`, `untrusted_origin`, `csrf_token_mismatch`, ...) with `auth_event` and `auth_status` fields, never the token.
+- Paraphrase failures log only the exception type, never the text or key.
+- Blob errors log only the HTTP status or exception type.
+
+---
+
+## 17. Local Development and Server Startup
 
 ```bash
-source .venv/bin/activate
-python3 -m unittest tests/test_diary.py
+# 1. activate the virtual environment and install (section 6)
+# 2. configure .env (section 7)
+python run_server.py
 ```
-All 7/7 tests pass (BNS Statutory Mapping, Dynamic Regex Extraction, PDF Generation, REST API Endpoints, and LLM Fallback Resilience).
 
+`run_server.py` reads `HOST` and `PORT` and starts Uvicorn without auto-reload. For development with reload:
+
+```bash
+uvicorn igwa_diary.api:app --reload --host 127.0.0.1 --port 8000
+```
+
+| URL | Purpose |
+|---|---|
+| `http://localhost:8000/docs` | Swagger UI (use *Authorize* for Bearer or cookie) |
+| `http://localhost:8000/python/health` | Health and database status |
+
+> `run_server.py` prints an "Interactive Web Dashboard" URL at `/app`. That dashboard no longer exists and the URL returns 404.
+
+**Evidence uploads need `BASE_URL`** even locally, e.g. `BASE_URL=http://localhost:8000`.
+
+**Public tunnel for demos** (not for production):
+
+```bash
+python run_tunnel.py                       # ngrok if NGROK_AUTHTOKEN is set, else Cloudflare
+python run_tunnel.py --provider cloudflare
+python run_tunnel.py --provider ngrok --domain your-domain.ngrok-free.dev
+```
+
+It starts the server on `127.0.0.1:$PORT` and prints the public URL and key endpoints. Remember to add the tunnel's origin to `DIARY_ALLOWED_ORIGINS` for browser clients and set `BASE_URL` to it.
+
+---
+
+## 18. Production Deployment and Service Management
+
+### 18.1 Docker Compose
+
+```bash
+cp .env.example .env     # fill in production values
+docker compose up -d --build
+docker compose logs -f igwa-diary
+docker compose restart igwa-diary
+docker compose down
+```
+
+- The image (`python:3.11-slim`) installs Chromium and fonts (`fonts-noto-core`, `fonts-deva`, `fonts-freefont-ttf`), installs `requirements.txt` and runs `python run_server.py`.
+- `docker-compose.yml` publishes `8000:8000`, loads `.env` through `env_file`, restarts `unless-stopped`, and mounts `./output` at `/app/output` so cached PDFs and **local evidence copies survive restarts**. Back this folder up.
+- `.env` is excluded from the image by `.dockerignore`; it is supplied at run time.
+- The compose file pins `LLM_PROVIDER=gemini`; remove it if you use another provider.
+
+### 18.2 Without Docker
+
+Install a Chromium-based browser and the dependencies, then run under a process manager. Example `systemd` unit:
+
+```ini
+[Unit]
+Description=IGWA Case Diary API
+After=network.target
+
+[Service]
+WorkingDirectory=/opt/igwa
+EnvironmentFile=/opt/igwa/.env
+ExecStart=/opt/igwa/.venv/bin/python run_server.py
+Restart=always
+User=igwa
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Control with `systemctl enable --now igwa`, `systemctl restart igwa`, `journalctl -u igwa -f`.
+
+### 18.3 Production checklist
+
+- [ ] **One worker process** (see section 21). Do not use `--workers N` with the current locking.
+- [ ] HTTPS terminated by a reverse proxy; `BASE_URL` set to that public HTTPS address.
+- [ ] `DIARY_JWT_*` match the Node.js backend; `DIARY_ALLOWED_ORIGINS` lists the real front-end origins.
+- [ ] `MONGODB_URI` set explicitly to a replica set, with a least-privilege user and IP allow-list.
+- [ ] `BLOB_READ_WRITE_TOKEN` from a Vercel store used for this service.
+- [ ] Persistent, backed-up `output/` volume; enough disk for evidence.
+- [ ] Health check on `GET /python/health`.
+- [ ] Reverse-proxy request-size limit above 100 MB for evidence uploads.
+- [ ] Credentials rotated if they were ever committed (section 20).
+
+Tuning: each PDF render starts a Chromium process; allow roughly 300 MB RAM per concurrent render and raise `PDF_RENDER_TIMEOUT` for very large diaries.
+
+---
+
+## 19. Testing
+
+The tests are isolated: **no live MongoDB, Blob or Gemini is contacted.** `tests/diary_test_support.py` replaces MongoDB with `mongomock`, replaces Vercel Blob with in-memory fakes, makes `urllib.request.urlopen` fail with "Offline test", and uses a test-only signing secret. `test_paraphrase.py` mocks `urlopen` and fails if the database is touched.
+
+```bash
+pip install -r requirements.txt -r tests/requirements.txt
+
+# whole suite, from the repository root
+python -m unittest discover -s tests -v
+
+# one file or one test
+python -m unittest tests.test_evidence -v
+python -m unittest tests.test_auth.TestCaseDiaryAuth.test_node_csrf_validation
+```
+
+> Run the tests with a `.env` that does not point at production. `igwa_diary.api` calls `load_dotenv()` on import, so real values in `.env` are loaded into the process; the fixtures override the ones that matter (database client, tokens, URLs), but do not rely on that for credentials of other services.
+
+| File | Covers |
+|---|---|
+| `test_auth.py` | JWT claims and algorithms, Bearer vs cookie, CSRF rules, CORS, FIR de-duplication, per-user isolation |
+| `test_case_list.py` | `GET /cases` filtering, pagination, sort and field contract |
+| `test_diary.py` | BNS mapping, Diary 01 generation, OCR payload flow, progress, lock, complete diary, chat |
+| `test_evidence.py` | Categories, multi-file uploads, validation, rollback, retries, private/public links, HEIF |
+| `test_paraphrase.py` | Paraphrase success, validation, Gemini failure modes, no input echo |
+| `test_pdf_layout.py` | Real Chromium layout, pagination, render failures, publish/retry, locked-page reuse, signatures |
+| `test_node_token_integration.py` | Optional: verifies tokens from the real Node.js login. Skipped unless `DIARY_NODE_ACCESS_TOKEN_FILE` / `DIARY_NODE_REFRESH_TOKEN_FILE` point to files holding a raw cookie value. |
+
+`test_pdf_layout.py` and some others need Chromium installed. `mongomock` has no sessions, so the evidence **transaction rollback** cannot be tested; it needs a real replica set.
+
+---
+
+## 20. Security Considerations
+
+**Handle with care — action needed before production**
+
+- **Credentials in the repository.** `.env.example` and the `DEFAULT_MONGO_URI` constant in `igwa_diary/database.py` contain what look like a real MongoDB connection string with a password, and `.env.example` also contains a Vercel Blob token pattern. These values are intentionally not repeated in this document. **Rotate them**, replace the examples with placeholders, and remove the hard-coded default so a missing `MONGODB_URI` fails instead of connecting to a shared database. Git history keeps old values, so rotation matters more than deletion.
+- `DEFAULT_USER_ID` in `database.py` is a fallback user id for legacy code paths; API requests always use the token's user.
+
+**Implemented controls**
+
+| Control | Where |
+|---|---|
+| JWT verification with required `exp`, optional issuer/audience, token-type check, strict algorithm allow-list | `auth.py` |
+| Double-submit CSRF, origin allow-list, duplicate header/cookie rejection | `auth.py` |
+| Auth runs **before** request bodies and uploads are parsed | `AuthenticatedRoute` |
+| Per-user case filter on every read and write; foreign ids return 404 | `database.case_access_filter` |
+| `Cache-Control: private, no-store` on authenticated responses | `AuthenticatedRoute` |
+| Upload validation by extension, MIME, content signature and size; image bomb limit | `evidence.py` |
+| Evidence file names sanitised; evidence directory mode 0700 | `api._store_evidence_upload` |
+| Secrets, tokens, Blob URLs and user text kept out of logs | `storage.py`, `llm_client.py`, `auth.py` |
+| Paraphrase 422 does not echo the submitted text; prompt-injection resistant prompt | `api.py`, `llm_client.py` |
+| Chromium runs with a private profile and a hard timeout | `pdf_formatter.py` |
+| Blob deletion limited to the `/case_diaries/` folder for PDFs | `publisher.py` |
+
+**Residual risks**
+
+- Public Blob URLs are readable by anyone holding the link (unguessable but not private). Evidence in a public store is only as private as its URL.
+- Chromium runs with `--no-sandbox` (needed in containers). Run it as a non-root user in a container with no extra privileges.
+- Hindi content of FIRs is personal data. Restrict database and Blob access, and set retention rules.
+- There is no rate limiting. Add it at the reverse proxy, especially for `/paraphrase` (Gemini cost) and uploads.
+- The Gemini API key is sent in the request URL (Google's REST convention). Do not log outgoing URLs.
+- Nothing in the code deletes evidence or diaries; locked diaries are immutable by design.
+
+---
+
+## 21. Troubleshooting and Known Limitations
+
+### 21.1 Troubleshooting
+
+| Symptom | Likely cause and fix |
+|---|---|
+| 503 `Access token verification is not configured.` | Incomplete `DIARY_JWT_*` settings. Check algorithm, key, user claim, and either type claim + type value or `DIARY_JWT_ACCESS_KEY_ONLY=true`. |
+| 401 on every call | Wrong key/algorithm, expired token, wrong type claim, or user claim is not a 24-hex ObjectId. Check the log reason code. |
+| 403 `Request failed CSRF validation.` | Origin not in `DIARY_ALLOWED_ORIGINS`; `X-CSRF-Token` differs from the `csrf-token` cookie; or a cookie client without Origin forgot `X-CSRF-Protection: 1`. Use Bearer for non-browser clients. |
+| `pdf_status: "failed"`, "No Chromium-based browser is installed" | Install Chrome/Chromium/Edge/Brave or use the Docker image. |
+| `pdf_status: "failed"`, "layout did not finish" / timeout | Increase `PDF_RENDER_TIMEOUT`; check fonts and memory; look for a stale `DISABLE_BROWSER_PDF=true`. |
+| "Upload to Vercel Blob Storage failed." | Missing or wrong `BLOB_READ_WRITE_TOKEN`, or Vercel unreachable. Fix, then `POST /diary/{id}/sync-pdf`. |
+| `pdf_status: "outdated"`, URLs are null | Content changed since the last publish. Call `sync-pdf`. |
+| Evidence upload 503 "Configure BASE_URL ..." | Set `BASE_URL` to an `https://` address (or `http://localhost`). |
+| Evidence upload 503 "storage is unavailable" | MongoDB down or not a replica set (transactions), or disk error. Retry the identical request. |
+| Evidence 409 "diary changed" | A concurrent change occurred. Retry the identical request. |
+| 404 for an id that exists | The case belongs to another user. |
+| `health` shows `database: disconnected` | Check `MONGODB_URI`, network allow-list, Atlas status. |
+| Paraphrase 503 | `GEMINI_API_KEY` missing, or `LLM_PROVIDER` is not `gemini`. |
+| Titles always the same generic text | No LLM key, or Gemini errors (see warnings in the log). Progress still works. |
+| `/app` returns 404 | The web dashboard was removed. |
+
+### 21.2 Known limitations
+
+- **Single process only.** Case, FIR-creation and PDF-publish locks live in process memory. Several Uvicorn workers or replicas can create duplicate diaries or overlapping uploads. Run one worker, or add a distributed lock.
+- **PDF cache is local.** `GENERATED_PDFS` and `output/diaries` are per instance.
+- **Evidence has no delete or edit endpoint**, and local copies grow without bound.
+- **Evidence files are stored twice** (local disk and Blob).
+- **Evidence transaction needs a replica set.**
+- **Officer rank is fixed** (`पु०अ०नि०`) on the lock signature; only the name is looked up.
+- **Titles and paraphrase depend on Gemini.** The default model name `gemini-1.5-flash` may be retired by Google; set `LLM_MODEL` to a current model.
+- **Two PDFs per change** means two Chromium renders and two uploads; large cases are slow to publish.
+- **`pyngrok` is not in `requirements.txt`**; `Pillow` is installed only through `pillow-heif`.
+- **The rule-based `FIRExtractor` and `extract_metadata()`** are library features; no endpoint accepts raw FIR text any more. The old endpoints `/api/generate-pdf`, `/api/generate-from-fir`, `/api/extract-metadata` and `/api/bns-crosswalk` no longer exist.
+- `UpdateProgressRequest.updated_by` and `ChatMessageRequest.user_id` are accepted in the schema but ignored; the token's user is always used.
+- `igwa_diary/templates/form_120a.html` is unused.
+- The service has no database migrations or index setup beyond the two evidence indexes.
+
+---
+
+*Maintainers: keep this file in step with `igwa_diary/api.py` (routes), `.env.example` (settings) and `DATABASE_ANALYSIS.md` (data). When an endpoint, variable or collection changes, update the matching section.*

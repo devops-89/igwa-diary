@@ -20,7 +20,7 @@ from igwa_diary.database import (
     current_pdf_url,
     save_published_pdf,
     forget_superseded_pdf,
-    load_case_snapshot,
+    load_case_pdf_parts,
     case_pdf_fingerprint,
     current_case_pdf_url,
     save_published_case_pdf,
@@ -133,11 +133,13 @@ def _diary_target(diary_id: str, *, preserve_locked: bool = False) -> _Target:
 
 
 def _case_target(case_id: str) -> _Target:
-    case_doc, models = load_case_snapshot(case_id)
+    # The published pages of locked diaries are final: they are copied into the cumulative PDF,
+    # and only the other diaries are rendered (the same rule as GET .../complete-diary/pdf).
+    case_doc, models, final_urls = load_case_pdf_parts(case_id)
     fingerprint = case_pdf_fingerprint(models)
 
     def render():
-        return (get_complete_case_diary_pdf(models),
+        return (render_case_pdf(models, final_urls),
                 blob_pdf_filename(models[0].fir_number, f"complete_{case_id}"))
 
     return _Target(

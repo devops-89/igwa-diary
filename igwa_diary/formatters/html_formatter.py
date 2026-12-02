@@ -16,6 +16,7 @@ from jinja2 import Environment, FileSystemLoader
 from markupsafe import Markup
 from PIL import Image, ImageOps
 
+from igwa_diary.application_text import reflow_in_content
 from igwa_diary.models import CaseDiary
 
 PACKAGE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -72,8 +73,24 @@ jinja_env.filters["image_source"] = _image_source
 
 def _render(diaries: List[CaseDiary]) -> str:
     return jinja_env.get_template(TEMPLATE_NAME).render(
-        diaries=[_with_signature_image(diary) for diary in diaries], font_css=_font_css(),
+        diaries=[_with_signature_image(_with_reflowed_application(diary)) for diary in diaries],
+        font_css=_font_css(),
     )
+
+
+def _with_reflowed_application(diary: CaseDiary) -> CaseDiary:
+    """
+    Display-only: re-wraps the application inside paragraph 02 to the column width. Only that
+    text changes, and only in this rendering; the stored diary is not touched.
+    """
+    if not any(entry.application_text for entry in diary.entries):
+        return diary
+    entries = [
+        entry.model_copy(update={"content": reflow_in_content(entry.content, entry.application_text)})
+        if entry.application_text else entry
+        for entry in diary.entries
+    ]
+    return diary.model_copy(update={"entries": entries})
 
 
 def _with_signature_image(diary: CaseDiary) -> CaseDiary:

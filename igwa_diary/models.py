@@ -150,6 +150,9 @@ class CaseDiaryEntry(BaseModel):
     entry_id: Optional[str] = Field(None, description="MongoDB Entry _id")
     created_at: Optional[str] = Field(None, description="Entry creation timestamp (ISO)")
     updated_at: Optional[str] = Field(None, description="Entry update timestamp (ISO)")
+    # Render-only: the application inside `content` (paragraph 02), so the PDF can reflow just that
+    # part. Never serialized (not in API responses or MongoDB) and never changes `content`.
+    application_text: Optional[str] = Field(None, exclude=True, repr=False)
 
 
 class CaseDiary(BaseModel):
@@ -339,33 +342,22 @@ def parse_fir_metadata_from_dict(raw: Dict[str, Any]) -> Optional[FIRMetadata]:
     offence_type = _to_str(c_src.get("case_type") or c_src.get("casetype") or c_src.get("offence_type") or "CRIMINAL")
     state = _to_str(c_src.get("state") or "बिहार")
 
-    # 9. Complaint Text / Narrative / Document Narrative / Application
-    application_text = _to_str(
-        c_src.get("application") or c_src.get("application_text") or c_src.get("applicationtext") or ""
-    )
-    complaint_text = application_text or _to_str(
-        c_src.get("complaint_text") or c_src.get("complainttext") or
-        c_src.get("document_narrative") or c_src.get("casepreview") or
-        c_src.get("case_preview") or c_src.get("fir_text") or
-        c_src.get("full_text") or c_src.get("narrative") or ""
-    )
+    # 9. Complaint Text: the application exactly as received. It is a source document, so it
+    # is neither trimmed nor reworded, and nothing is generated when it is absent.
+    def _source_text(*keys: str) -> str:
+        for key in keys:
+            value = c_src.get(key)
+            if isinstance(value, dict):
+                value = value.get("hi") or value.get("en") or value.get("org")
+            if isinstance(value, str) and value.strip():
+                return value
+        return ""
 
-    # If no raw narrative/application was passed, synthesize a fallback FIR application from the metadata
-    if not complaint_text or not complaint_text.strip():
-        accused_names_str = ", ".join([a.name for a in accused_list]) if accused_list else "अज्ञात व्यक्तियों"
-        title_subject = c_src.get("title") or f"{acts_and_sections} के अंतर्गत प्राथमिकी दर्ज करने"
-        complaint_text = (
-            f"सेवा में,\n"
-            f"थाना प्रभारी / थानाध्यक्ष महोदय,\n"
-            f"{police_station} थाना, जिला - {district}।\n\n"
-            f"विषय: {title_subject} के संबंध में आवेदन।\n\n"
-            f"महाशय,\n"
-            f"सविनय निवेदन है कि मैं, {complainant.name}, {police_station} थाना क्षेत्र का निवासी हूँ। "
-            f"दिनांक {incident_date or fir_date} को स्थान {po} पर घटना घटित हुई। "
-            f"उक्त घटना में नामजद अभियुक्तगण {accused_names_str} की संलिप्तता पाई गई है। "
-            f"अतः श्रीमान से सादर प्रार्थना है कि उक्त घटना के संबंध में धारा {acts_and_sections} के तहत "
-            f"प्राथमिकी दर्ज कर नामजद अभियुक्तों के विरुद्ध कठोर कानूनी कार्रवाई की जाए।"
-        )
+    complaint_text = _source_text(
+        "application", "application_text", "applicationtext",
+        "complaint_text", "complainttext", "document_narrative",
+        "fir_text", "full_text", "narrative",
+    )
 
     # 10. Evidence Images / Document
     images = (
@@ -590,7 +582,6 @@ class ApiResponse(BaseModel):
     db_saved:         Optional[bool]             = Field(False, description="True if case + diary saved to MongoDB")
     case_diary:       Optional[CaseDiaryResponse]= Field(None, description="Generated diary paragraphs")
     markdown:         Optional[str]              = Field(None, description="Markdown version of the diary")
-    pdf_base64:       Optional[str]              = Field(None, description="Base64-encoded Form 120A PDF bytes")
     # kept for internal use, excluded from the Flutter-facing docs
     metadata:         Optional[FIRMetadata]      = Field(None, exclude=True)
     _full_diary:      Optional[CaseDiary]        = None

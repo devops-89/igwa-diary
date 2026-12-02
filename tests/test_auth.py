@@ -320,7 +320,7 @@ class TestCaseDiaryAuth(IsolatedDiaryTest):
                               files={"files": ("note.txt", b"denied", "text/plain")})
             self.assertEqual(response.status_code, 404)
             self.assertEqual(self.upload.call_count, calls)
-            b_entry = b.get(f"{ROOT}/diary/{other['diary_id']}/progress").json()["progress"][-1]["entry_id"]
+            b_entry = b.post(f"{ROOT}/case/{other['case_id']}/progress", json={"progress": "B's progress"}).json()["entry_id"]
             res = b.put(f"{ROOT}/progress/{b_entry}", json={"evidence_ids": [evidence_id], "updated_by": USER_A})
             self.assertEqual(res.status_code, 200, res.text)
             self.assertEqual(res.json()["entry"]["evidenceIds"], [])

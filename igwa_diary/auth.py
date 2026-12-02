@@ -5,7 +5,6 @@ import os
 import re
 from typing import Annotated
 from urllib.parse import unquote, urlsplit
-
 import jwt
 from bson import ObjectId
 from fastapi import Depends, HTTPException, Request
@@ -15,7 +14,6 @@ logger = logging.getLogger(__name__)
 _BEARER_HEADER = re.compile(r"Bearer +([A-Za-z0-9._~+/-]+=*)", re.IGNORECASE | re.ASCII)
 _BAD_PERCENT_ESCAPE = re.compile(r"%(?![0-9A-Fa-f]{2})")
 _BAD_CSRF_VALUE = re.compile(r"[\x00-\x1f\x7f,]")
-
 
 def _reject_token(reason: str) -> HTTPException:
     logger.warning("Case diary authentication rejected (%s)", reason,

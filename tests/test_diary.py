@@ -310,17 +310,21 @@ class TestDynamicCaseDiary(IsolatedDiaryTest):
         diary1_id = data["diary_id"]
 
         try:
-            # TEST 1 & 2: Day 01 consolidation — adding progress on Day 01 date must consolidate into (02), not create Diary 02 or (04)
+            # TEST 1 & 2: Day 01 progress is its own paragraph (03); it is never merged into (02)
             d1_before = client.get(f"/python/api/diary/{diary1_id}").json()
             self.assertEqual(len(d1_before["entries"]), 2)
+            intro_before = d1_before["entries"][1]["content"]
             prog_day1 = client.post(f"/python/api/case/{case_id}/progress", json={
                 "progress": "अतिरिक्त अवलोकन: वादी द्वारा प्रस्तुत मोबाइल नंबर का विवरण संलग्न किया गया।",
             })
             self.assertEqual(prog_day1.status_code, 200)
             self.assertEqual(prog_day1.json()["diary_id"], diary1_id)
+            self.assertEqual(prog_day1.json()["para_number"], "(03)")
             d1_after = client.get(f"/python/api/diary/{diary1_id}").json()
-            self.assertEqual(len(d1_after["entries"]), 2)
-            self.assertIn("अतिरिक्त अवलोकन", d1_after["entries"][1]["content"])
+            self.assertEqual(len(d1_after["entries"]), 3)
+            self.assertEqual(d1_after["entries"][1]["content"], intro_before)
+            self.assertNotIn("अतिरिक्त अवलोकन", d1_after["entries"][1]["content"])
+            self.assertIn("अतिरिक्त अवलोकन", d1_after["entries"][2]["content"])
 
             # Upload real image and PDF fixtures after the Day 01 progress check.
             from io import BytesIO
@@ -533,7 +537,7 @@ class TestDynamicCaseDiary(IsolatedDiaryTest):
         self.assertIn("action-tag", html)
 
     def test_application_and_firdocument_payload(self):
-        """Verify application field replaces auto-generated application in full format and firDocument is accepted."""
+        """Verify the application field is inserted as received and firDocument is accepted."""
         full_app = (
             "सेवा में,\n"
             "    थानाध्यक्ष महोदय,\n"

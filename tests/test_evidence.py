@@ -482,9 +482,11 @@ class EvidenceTests(IsolatedDiaryTest):
             first = self.upload_ok(client, case_id, "OTHER", [("first.txt", b"First", "text/plain")])
             self.assertEqual(client.post(progress_url, json={"progress": "After evidence"}).status_code, 200)
             entries = database.get_entries_for_diary_from_mongodb(first["diary_id"])
-            self.assertIn("Before evidence", entries[1]["entryText"]["hi"])
-            self.assertEqual(entries[2]["title"], "साक्ष्य")
-            self.assertEqual(entries[3]["entryText"]["hi"], "After evidence")
+            # Progress is never merged into the case introduction (02): each entry has its own paragraph.
+            self.assertNotIn("Before evidence", entries[1]["entryText"]["hi"])
+            self.assertEqual(entries[2]["entryText"]["hi"], "Before evidence")
+            self.assertEqual(entries[3]["title"], "साक्ष्य")
+            self.assertEqual(entries[4]["entryText"]["hi"], "After evidence")
 
             def upload_parallel(i):
                 return self.upload_ok(client, case_id, "OTHER", [(f"{i}.txt", str(i).encode(), "text/plain")])
@@ -512,7 +514,7 @@ class EvidenceTests(IsolatedDiaryTest):
             self.assertEqual(later["evidence"][0]["evidenceId"], "FIR/0286/2026-EVE-08")
             self.assertEqual(locked_entries, database.get_entries_for_diary_from_mongodb(first["diary_id"]))
             new_entries = database.get_entries_for_diary_from_mongodb(later["diary_id"])
-            self.assertEqual(new_entries[-1]["activityDate"], locked_entries[2]["activityDate"])
+            self.assertEqual(new_entries[-1]["activityDate"], locked_entries[3]["activityDate"])
             self.assertNotEqual(new_entries[-1]["activityDate"], later["diary_date"])
             paras = [e["paraNumber"] for e in locked_entries + new_entries]
             self.assertEqual(paras, [f"({i:02d})" for i in range(1, len(paras) + 1)])
