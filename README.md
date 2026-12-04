@@ -75,7 +75,7 @@ The Node.js backend and this service share one MongoDB database (`Igwa`). This s
 | Locking | `POST /diary/{id}/lock` records officer, time and signature, appends the closing statement and makes that diary read-only. Later work goes to the next date's diary. |
 | Evidence | Up to 10 files per request, validated by extension, MIME type and file signature. Stored in Vercel Blob, numbered per case (`<FIR>-EVE-01`), and written into the diary as paragraphs in one transaction. |
 | PDFs | Per-diary PDF and cumulative case PDF, published to Vercel Blob. A stored PDF is reused unless content changed. Locked diaries' PDFs are final and are copied, never re-rendered. |
-| Chat history | Stores AI chat messages per case and per user. |
+| Chat history | Records Diary activities in the shared Chatbot conversation timeline. |
 | Paraphrasing | Stateless Gemini endpoint that rewrites text in professional police language. Nothing is stored. |
 | BNS / BNSS mapping | `bns_mapper.py` maps IPC sections to BNS and CrPC sections to BNSS. |
 | Security | Verifies the Node.js access JWT (cookie or Bearer), double-submit CSRF check, per-user case ownership, `Cache-Control: private, no-store` on every response. |
@@ -426,9 +426,7 @@ Interactive docs: `http://localhost:8000/docs`. Examples below use `/python/api`
 | 17 | GET | `/evidence/by-url?url=` | Evidence details by URL |
 | 18 | GET | `/evidence/{evidence_id}/file` | Stream a stored evidence file |
 | 19 | GET | `/evidence/{evidence_id}` | Evidence details by `evidenceId` or `_id` |
-| 20 | POST | `/case/{case_id}/chat-history` | Save a chat message |
-| 21 | GET | `/case/{case_id}/chat-history` | Read chat history |
-| 22 | POST | `/paraphrase` | Rewrite text (Gemini) |
+| 20 | POST | `/paraphrase` | Rewrite text (Gemini) |
 
 All requests in the examples assume a valid token. With curl:
 
@@ -470,6 +468,25 @@ curl -H "Authorization: Bearer $TOKEN" http://localhost:8000/python/api/cases
 `database` is `disconnected` if MongoDB does not answer a ping; the endpoint still returns 200.
 
 ### 9.5 `POST /process-fir-payload`
+
+FIR intake, both progress POST routes, evidence upload, and diary locking share
+the Chatbot timeline. Omit `conversation_id` or send JSON `null` to start a
+conversation. For multipart evidence uploads, omit the form field to start;
+an identical batch replay can reuse its original conversation. Send the
+returned ID on later writes to continue that conversation.
+
+Every successful write returns `conversation_id` alongside its existing
+fields. Invalid, deleted, inaccessible, or unknown conversation IDs return
+`404`. A conversation linked to a different case returns `409`. If a
+recoverable error follows conversation creation, keep the ID from
+`X-Conversation-ID` when present. An evidence response that reports a PDF
+publication failure includes the resolved ID and `retry_pdf_url` in its body.
+
+View the timeline through
+`GET /python/chat/api/conversations/{conversation_id}/messages` on the
+Chatbot service. Both services must use the same MongoDB database and
+authenticated user identity. Chat-linked writes require MongoDB transaction
+support and the existing Chatbot history indexes.
 
 Creates the case and Diary 01 and publishes both PDFs.
 
@@ -547,14 +564,18 @@ Notes:
 
 ### 9.6 `GET /cases?page=1&limit=10`
 
-Active cases of the caller, newest first. `limit` is 1 to 100.
+Active cases of the caller, sorted by `createdAt` and then `_id` in descending order.
+`page` defaults to 1 and must be at least 1. `limit` defaults to 10 and must be between 1 and 100.
+Empty and out-of-range pages return an empty `data` array. `has_previous` is true when a populated
+page exists before the requested page.
 
 ```json
 {
   "success": true,
   "statusCode": 200,
   "data": [{
-    "id": "6b0c20daa2d7ce4569c928bc", "status": "ASSIGNED", "title": "Case 0286/2026",
+    "id": "6b0c20daa2d7ce4569c928bc", "conversation_id": "6b1138e3249320690cd61e8d",
+    "status": "ASSIGNED", "title": "Case 0286/2026",
     "firNumber": "0286/2026", "firDate": "2026-12-01T00:00:00Z", "firDocument": null,
     "policeStation": "कसबा", "district": "पूर्णियाँ", "firRegisteredBy": "परीक्षण",
     "accusedPersons": ["अज्ञात"], "legalSections": ["BNS 303"],
@@ -564,11 +585,24 @@ Active cases of the caller, newest first. `limit` is 1 to 100.
     "summary": "Initial scene inspection.", "casePdfUrl": null, "deletedAt": null,
     "createdAt": "2026-12-01T08:00:00Z", "updatedAt": "2026-12-01T08:00:00Z"
   }],
-  "meta": { "total": 1, "page": 1, "limit": 10, "totalPages": 1 }
+  "meta": {
+    "total": 1, "page": 1, "limit": 10, "totalPages": 1,
+    "has_next": false, "has_previous": false
+  }
 }
 ```
 
 Multilingual fields (`{en, hi, org}`) are flattened (preferring `hi`). `summary` is that of Diary 01. `casePdfUrl` is shown only if it is a Vercel Blob URL.
+`conversation_id` is the caller's most recently active, non-deleted conversation for the case, or `null` when none exists.
+
+The [database index inventory](DATABASE_ANALYSIS.md#indexes-present) lists single-field case
+indexes. If equivalent compound indexes are missing, provision these on the Case Diary database
+to support both access branches and the page sort.
+
+```javascript
+db.cases.createIndex({ createdById: 1, deletedAt: 1, createdAt: -1, _id: -1 })
+db.cases.createIndex({ assignedToId: 1, createdById: 1, deletedAt: 1, createdAt: -1, _id: -1 })
+```
 
 ### 9.7 Diaries
 
@@ -751,19 +785,7 @@ Other statuses: 404 case not found, 409, 413 (over 50 MB per file or 100 MB per 
 
 **`GET /evidence/{evidence_id}/file`** streams the local copy of the file with `Cache-Control: private, no-store` and `X-Content-Type-Options: nosniff`. PDFs, images, audio and video open inline; other types download. 404 if the local file is gone.
 
-### 9.12 Chat history
-
-**`POST /case/{case_id}/chat-history`**
-
-```json
-{ "role": "user", "content": "What is the next step?", "diary_id": null, "metadata": {} }
-```
-
-Returns `{"success": true, "message_id": "...", "record": {...}}`. If `diary_id` is given it must belong to the case. The user comes from the token (the `user_id` in the schema is ignored).
-
-**`GET /case/{case_id}/chat-history?limit=100`**: the caller's messages for the case, oldest first (`limit` 1 to 500). Returns `{"success", "case_id", "count", "history"}`.
-
-### 9.13 `POST /paraphrase`
+### 9.12 `POST /paraphrase`
 
 ```bash
 curl -X POST http://localhost:8000/python/api/paraphrase \
@@ -791,7 +813,7 @@ Database `Igwa` (override with `MONGODB_DB_NAME`). There is no schema validation
 | `case_diaries` | this service | One document per date-wise diary |
 | `case_diary_entries` | this service | Paragraphs of a diary |
 | `evidences` | this service | Metadata of uploaded files |
-| `chat_histories` | this service | Chat messages per case and user |
+| `chat_histories` | legacy | Previously stored case-scoped chat messages |
 | `users` | Node.js | Read only, to find the officer's name when locking |
 
 Other collections in the database (`user_profiles`, `otps`, `conversations`, `messages`, `feedbacks`) belong to the Node.js backend.
@@ -874,7 +896,8 @@ Unique indexes, created on first use:
 
 ### 10.7 `chat_histories`
 
-`_id`, `caseId`, `userId`, `diaryId`, `role`, `content`, `metadata`, `createdAt`.
+Legacy records may still exist in this collection. Diary activities use the
+shared Chatbot history described in section 9.5.
 
 ### 10.8 Connection settings
 
@@ -1293,7 +1316,7 @@ python -m unittest tests.test_auth.TestCaseDiaryAuth.test_node_csrf_validation
 - **Two PDFs per change** means two Chromium renders and two uploads; large cases are slow to publish.
 - **`pyngrok` is not in `requirements.txt`**; `Pillow` is installed only through `pillow-heif`.
 - **The rule-based `FIRExtractor` and `extract_metadata()`** are library features; no endpoint accepts raw FIR text any more. The old endpoints `/api/generate-pdf`, `/api/generate-from-fir`, `/api/extract-metadata` and `/api/bns-crosswalk` no longer exist.
-- `UpdateProgressRequest.updated_by` and `ChatMessageRequest.user_id` are accepted in the schema but ignored; the token's user is always used.
+- `UpdateProgressRequest.updated_by` is accepted in the schema but ignored; the token's user is always used.
 - `igwa_diary/templates/form_120a.html` is unused.
 - The service has no database migrations or index setup beyond the two evidence indexes.
 

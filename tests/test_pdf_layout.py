@@ -267,7 +267,8 @@ class PublicationTests(IsolatedDiaryTest):
                 text = "\n".join(" ".join(line.split()) for line in document[-1].get_text().splitlines())
             self.assertIn(f"समर्पित\nसुनील कुमार\n{date}\nपु० अ० नि०\nकसबा", text)
             schema = client.get("/openapi.json").json()
-            self.assertEqual(set(schema["components"]["schemas"]["LockDiaryRequest"]["properties"]), {"signature_data"})
+            self.assertEqual(set(schema["components"]["schemas"]["ConversationLockRequest"]["properties"]),
+                             {"signature_data", "conversation_id"})
 
     def test_lock_renders_png_signature_and_omits_empty_signature_space(self):
         encoded = base64.b64encode(png(111, 37)).decode()

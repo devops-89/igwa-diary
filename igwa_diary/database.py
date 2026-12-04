@@ -419,7 +419,7 @@ def case_access_filter(user_id: str) -> Dict[str, Any]:
     return {"deletedAt": None, "$or": access}
 
 
-def find_case_for_fir(case_data: Dict[str, Any], user_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+def find_case_for_fir(case_data: Dict[str, Any], user_id: Optional[str] = None, *, session=None) -> Optional[Dict[str, Any]]:
     """
     The existing case of this FIR. FIR numbers repeat between police stations, so the
     police station and district must match as well.
@@ -430,14 +430,14 @@ def find_case_for_fir(case_data: Dict[str, Any], user_id: Optional[str] = None) 
     query = {"firNumber": fir_no, "deletedAt": None}
     if user_id is not None:
         query.update(case_access_filter(user_id))
-    for case in get_db()["cases"].find(query):
+    for case in get_db()["cases"].find(query, session=session):
         if all(_place_names(case.get(key)) & _place_names(case_data.get(key))
                for key in ("policeStation", "district")):
             return case
     return None
 
 
-_fir_creation_lock = threading.Lock()
+_fir_creation_lock = threading.RLock()
 
 
 def create_case_diary_once(
@@ -448,6 +448,7 @@ def create_case_diary_once(
     *,
     user_id: Optional[str] = None,
     summary: Optional[str] = None,
+    session=None,
 ) -> Tuple[Optional[str], Optional[Dict[str, Any]], bool]:
     """
     Saves the case and its first diary, unless the FIR's case already has a diary: then
@@ -456,17 +457,19 @@ def create_case_diary_once(
     """
     with _fir_creation_lock:
         try:
-            case = find_case_for_fir(case_data, user_id)
+            case = find_case_for_fir(case_data, user_id, session=session)
             if case:
                 latest = list(
                     get_db()["case_diaries"]
-                    .find({"caseId": str(case["_id"]), "deletedAt": None})
+                    .find({"caseId": str(case["_id"]), "deletedAt": None}, session=session)
                     .sort("diaryNo", -1).limit(1)
                 )
                 if latest:
                     return str(case["_id"]), latest[0], False
-            case_id, _ = save_case_to_mongodb(case_data, user_id=user_id)
+            case_id, _ = save_case_to_mongodb(case_data, user_id=user_id, session=session)
         except Exception as e:
+            if session is not None:
+                raise
             logger.warning(f"MongoDB case save error: {e}")
             return None, None, False
 
@@ -475,9 +478,11 @@ def create_case_diary_once(
                 save_case_diary_to_mongodb(
                     case_id=case_id, diary_no=1, diary=diary,
                     download_url=None, pdf_path=pdf_path, diary_id=diary_id, user_id=user_id,
-                    summary=summary,
+                    summary=summary, session=session,
                 )
             except Exception as e:
+                if session is not None:
+                    raise
                 logger.warning(f"MongoDB diary save error: {e}")
                 return case_id, None, False
         return case_id, None, True
@@ -488,6 +493,7 @@ def save_case_to_mongodb(
     case_id: Optional[str] = None,
     *,
     user_id: Optional[str] = None,
+    session=None,
 ) -> Tuple[str, Dict[str, Any]]:
     """
     Saves or updates case metadata in the 'cases' collection.
@@ -508,21 +514,23 @@ def save_case_to_mongodb(
             oid = ObjectId(case_id)
             case_data["updatedAt"] = now
             update_fields = {k: v for k, v in case_data.items() if k not in immutable_fields}
-            cases_coll.update_one({"_id": oid, **access}, {"$set": update_fields})
-            existing = cases_coll.find_one({"_id": oid, **access})
+            cases_coll.update_one({"_id": oid, **access}, {"$set": update_fields}, session=session)
+            existing = cases_coll.find_one({"_id": oid, **access}, session=session)
             if existing:
                 return str(existing["_id"]), existing
         except Exception as e:
+            if session is not None:
+                raise
             logger.warning(f"Failed to update existing case with ID {case_id}: {e}")
 
     # Check if this FIR already has a case (same number, police station and district)
     fir_no = case_data.get("firNumber")
-    existing = find_case_for_fir(case_data, user_id)
+    existing = find_case_for_fir(case_data, user_id, session=session)
     if existing:
         oid = existing["_id"]
         update_fields = {k: v for k, v in case_data.items() if k not in immutable_fields}
         update_fields["updatedAt"] = now
-        result = cases_coll.update_one({"_id": oid, **access}, {"$set": update_fields})
+        result = cases_coll.update_one({"_id": oid, **access}, {"$set": update_fields}, session=session)
         if result.matched_count:
             existing.update(update_fields)
             return str(oid), existing
@@ -531,7 +539,7 @@ def save_case_to_mongodb(
     if "_id" not in case_data:
         case_data["_id"] = ObjectId()
     
-    cases_coll.insert_one(case_data)
+    cases_coll.insert_one(case_data, session=session)
     case_id_str = str(case_data["_id"])
     logger.info(f"Created new case in MongoDB with ID: {case_id_str} (FIR: {fir_no})")
     return case_id_str, case_data
@@ -547,6 +555,7 @@ def save_case_diary_to_mongodb(
     diary_id: Optional[str] = None,
     *,
     summary: Optional[str] = None,
+    session=None,
 ) -> Tuple[str, Dict[str, Any], List[Dict[str, Any]]]:
     """
     Inserts a case diary and its individual paragraphs strictly conforming to:
@@ -628,7 +637,7 @@ def save_case_diary_to_mongodb(
         "__v": 0
     }
 
-    diaries_coll.insert_one(diary_doc)
+    diaries_coll.insert_one(diary_doc, session=session)
     logger.info(f"Saved case diary to MongoDB with ID: {diary_id_str} for case: {case_id}")
 
     # 2. Insert Individual Diary Entries (matching NestJS CaseDiaryEntry entity)
@@ -677,7 +686,7 @@ def save_case_diary_to_mongodb(
             saved_entries.append(entry_doc)
 
         if saved_entries:
-            entries_coll.insert_many(saved_entries)
+            entries_coll.insert_many(saved_entries, session=session)
             logger.info(f"Saved {len(saved_entries)} entries to case_diary_entries for diary: {diary_id_str}")
 
     return diary_id_str, diary_doc, saved_entries
@@ -1705,48 +1714,6 @@ def get_evidence_by_url(url: str) -> Optional[Dict[str, Any]]:
     """Finds evidence by its stored URL."""
     db = get_db()
     return db["evidences"].find_one({"url": str(url), "deletedAt": None})
-
-
-# ==============================================================================
-# Chat History ('chat_histories' collection) — Strictly Scoped by Case & User
-# ==============================================================================
-
-def save_chat_message_to_mongodb(
-    case_id: str,
-    role: str,
-    content: str,
-    user_id: Optional[str] = None,
-    diary_id: Optional[str] = None,
-    metadata: Optional[Dict[str, Any]] = None,
-) -> Dict[str, Any]:
-    """Saves a chat message associated strictly with a case_id and user_id."""
-    db = get_db()
-    now = datetime.datetime.utcnow()
-    doc: Dict[str, Any] = {
-        "_id": ObjectId(),
-        "caseId": str(case_id),
-        "userId": str(user_id or DEFAULT_USER_ID),
-        "diaryId": str(diary_id) if diary_id else None,
-        "role": role,
-        "content": content,
-        "metadata": metadata or {},
-        "createdAt": now,
-    }
-    db["chat_histories"].insert_one(doc)
-    return doc
-
-
-def get_chat_history_from_mongodb(
-    case_id: str,
-    user_id: Optional[str] = None,
-    limit: int = 100
-) -> List[Dict[str, Any]]:
-    """Retrieves chronological chat history for a case (never mixing histories between cases)."""
-    db = get_db()
-    query: Dict[str, Any] = {"caseId": str(case_id)}
-    if user_id:
-        query["userId"] = str(user_id)
-    return list(db["chat_histories"].find(query).sort("createdAt", 1).limit(limit))
 
 
 # ==============================================================================

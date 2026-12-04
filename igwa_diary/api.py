@@ -42,20 +42,20 @@ from igwa_diary.evidence import (
 )
 from igwa_diary.auth import AuthenticatedRoute, AuthenticatedUser, trusted_origins
 from igwa_diary.case_list import list_user_cases
+from igwa_diary.history import CONVERSATION_HELP, ConversationId, DiaryHistory, conversation_error, record_result
 from igwa_diary.models import (
     FIRMetadata, ApiResponse, CaseDiary, CaseDiaryEntry, CaseDiaryResponse, CaseListResponse, DiaryEntryResponse,
-    AddProgressRequest, UpdateProgressRequest, LockDiaryRequest, ChatMessageRequest,
+    AddProgressRequest, UpdateProgressRequest, LockDiaryRequest,
     parse_fir_metadata_from_dict,
     ParaphraseRequest, ParaphraseData, ParaphraseResponse
 )
 from igwa_diary import get_diary_markdown, get_diary_html, get_diary_pdf
 from igwa_diary.generator import CaseDiaryGenerator
-from igwa_diary.storage import upload_pdf_to_blob, upload_evidence_blob, sign_evidence_blob_url, delete_evidence_blob
+from igwa_diary.storage import upload_evidence_blob, sign_evidence_blob_url, delete_evidence_blob
 from igwa_diary.formatters.pdf_formatter import PdfRenderError
 from igwa_diary.publisher import (
     final_diary_pdf, render_case_pdf,
     publish_diary_pdf, publish_case_pdf, blob_pdf_filename, PdfPublishError, PdfUploadError,
-    UPLOAD_RETRIES, PDF_CACHE_MAX_AGE,
 )
 from igwa_diary.llm_client import generate_progress_title, paraphrase_text, ParaphraseError
 from igwa_diary.database import (
@@ -64,6 +64,8 @@ from igwa_diary.database import (
     is_db_connected,
     build_case_document,
     create_case_diary_once,
+    find_case_for_fir,
+    _fir_creation_lock,
     load_case_snapshot,
     load_case_pdf_parts,
     finalized_pdf_url,
@@ -83,8 +85,6 @@ from igwa_diary.database import (
     list_evidence_for_case,
     get_evidence_by_id,
     get_evidence_by_url,
-    save_chat_message_to_mongodb,
-    get_chat_history_from_mongodb,
     build_case_diary_model_from_db,
 )
 
@@ -97,6 +97,7 @@ logger = logging.getLogger("igwa_diary.api")
 
 class FIRPayload(BaseModel):
     """FIR OCR metadata and the optional frontend diary summary."""
+    conversation_id: ConversationId = Field(None, description=CONVERSATION_HELP)
     firNumber:       str            = Field(...,  alias="firNumber",        description="FIR Registration Number (e.g. 675/25)")
     policeStation:   str            = Field(...,  alias="policeStation",     description="थाना नाम (e.g. नगर, कंकड़बाग)")
     district:         str            = Field(...,  alias="district",           description="जिला (e.g. सारण, पटना)")
@@ -354,9 +355,79 @@ def _existing_diary_response(case_id: str, diary_doc: Dict[str, Any]) -> ApiResp
     )
 
 
+class FIRResponse(ApiResponse):
+    conversation_id: str
+
+
+def _check_fir_conversation(history, case_data, session=None):
+    existing_case = find_case_for_fir(case_data, history.user_id, session=session)
+    history.require_compatible(str(existing_case["_id"]) if existing_case else None, session)
+    return existing_case
+
+
+def _save_linked_fir(user_id, history, case_data, diary, diary_id, summary):
+    attempted_result = None
+
+    def save(session):
+        nonlocal attempted_result
+        existing_case = (_check_fir_conversation(history, case_data, session) if history
+                         else find_case_for_fir(case_data, user_id, session=session))
+        # Each transaction attempt gets its own mutable case input.
+        result = create_case_diary_once(
+            dict(case_data), diary, diary_id, _pdf_cache_path(diary_id),
+            user_id=user_id, summary=summary, session=session,
+        )
+        case_id, existing_diary, saved = result
+        if not case_id or not (saved or existing_diary):
+            raise HTTPException(503, "The case and diary could not be saved.")
+        resolved = DiaryHistory.resolve(
+            user_id, str(history.conversation_id) if history else None,
+            case={**case_data, "_id": case_id}, session=session,
+        )
+        attempted_result = result, existing_case is None, resolved
+        return attempted_result
+
+    try:
+        with _fir_creation_lock:
+            return DiaryHistory.transaction(save)
+    except PyMongoError as exc:
+        if exc.has_error_label("UnknownTransactionCommitResult"):
+            # Verify the proposed diary before the caller can treat this as retryable.
+            if attempted_result:
+                (case_id, existing_diary, _), _, resolved = attempted_result
+                try:
+                    if (resolved.owned().get("case_id") == case_id
+                            and (existing_diary or get_diary_from_mongodb(diary_id))):
+                        return attempted_result
+                except (PyMongoError, HTTPException):
+                    pass
+            logger.error("FIR transaction commit was not confirmed for diary %s", diary_id)
+            raise HTTPException(503, "Case diary save outcome is uncertain. Check the case before resubmitting.") from None
+        raise HTTPException(503, "The case and diary could not be saved.") from None
+
+
+def _record_fir(history, response, fir_number, operation_id, case_created):
+    case_ref = {"case_id": response.case_id}
+    diary_ref = {**case_ref, "diary_id": response.diary_id}
+    fir = {"fir_number": fir_number}
+    events = []
+    if case_created:
+        events.extend([
+            ("user", "text", "Create a case from this FIR.", case_ref, {**fir, "action": "case_creation_request"}),
+            ("assistant", "case_created", "Case created successfully.", case_ref, fir),
+        ])
+    events.extend([
+        ("user", "diary_request", "Generate a case diary from this FIR.", diary_ref, fir),
+        ("assistant", "diary_generated", response.message, diary_ref,
+         {**fir, "diary_number": response.case_diary.diary_number, "diary_reused": response.diary_reused,
+          "pdf_status": response.pdf_status, "pdf_download_url": response.pdf_download_url}),
+    ])
+    return FIRResponse(**record_result(history, response.model_dump(), f"fir/{operation_id}", response.case_id, events))
+
+
 @router.post(
     "/process-fir-payload",
-    response_model=ApiResponse,
+    response_model=FIRResponse,
     summary="Process OCR FIR Payload → Generate Diary + Save to DB",
     description=(
         "**Primary endpoint for the Flutter/App Team.**\n\n"
@@ -367,16 +438,23 @@ def _existing_diary_response(case_id: str, diary_doc: Dict[str, Any]) -> ApiResp
         "Returns `case_id`, `diary_id` (unique MongoDB ObjectIds), `pdf_download_url` (cumulative case PDF) "
         "and `diary_pdf_url`.\n\n"
         "If this FIR (same number, police station and district) already has a diary, nothing new is "
-        "created: the latest diary is returned with `diary_reused` = true."
-    )
+        "created: the latest diary is returned with `diary_reused` = true. "
+        + CONVERSATION_HELP
+    ),
+    responses={404: {"description": "Conversation not found or unavailable to this user"},
+               409: {"description": "Conversation linked to a different case"}},
 )
 async def process_fir_payload(payload: FIRPayload, authenticated_user: AuthenticatedUser):
     """
     Accepts the 13-field OCR FIR payload, generates Case Diary 01 and saves it.
     """
+    committed_history = None
     try:
+        history = None
+        if payload.conversation_id is not None:
+            history = await asyncio.to_thread(DiaryHistory.resolve, authenticated_user, payload.conversation_id)
         # Convert the typed Pydantic model → dict (using field aliases as keys)
-        raw = payload.model_dump(by_alias=True, exclude={"summary"})
+        raw = payload.model_dump(by_alias=True, exclude={"summary", "conversation_id"})
 
         # Parse into FIRMetadata (the internal rich model used by the generator)
         meta = parse_fir_metadata_from_dict(raw)
@@ -385,6 +463,11 @@ async def process_fir_payload(payload: FIRPayload, authenticated_user: Authentic
 
         # Build the MongoDB 'cases' document matching the NestJS Case entity schema
         case_data = build_case_document(meta, raw_payload=raw, user_id=authenticated_user)
+        if history:
+            try:
+                await asyncio.to_thread(_check_fir_conversation, history, case_data)
+            except PyMongoError:
+                raise HTTPException(503, "Conversation history is unavailable.") from None
 
         def _generate_diary():
             diary = generator.generate(meta, diary_number="01", use_bns_modern=True)
@@ -403,13 +486,15 @@ async def process_fir_payload(payload: FIRPayload, authenticated_user: Authentic
         # Persistence: one case per FIR, and no second Diary 01
         # ------------------------------------------------------------------
         diary_id = str(ObjectId())
-        case_id, existing_diary, db_saved = await asyncio.to_thread(
-            create_case_diary_once, case_data, diary, diary_id, _pdf_cache_path(diary_id),
-            user_id=authenticated_user, summary=payload.summary,
+        (case_id, existing_diary, db_saved), case_created, committed_history = await asyncio.to_thread(
+            _save_linked_fir, authenticated_user, history, case_data, diary, diary_id, payload.summary,
         )
 
         if existing_diary:
-            return await asyncio.to_thread(_existing_diary_response, case_id, existing_diary)
+            response = await asyncio.to_thread(_existing_diary_response, case_id, existing_diary)
+            return await asyncio.to_thread(
+                _record_fir, committed_history, response, payload.firNumber, diary_id, case_created,
+            )
 
         filename = blob_pdf_filename(diary.fir_number, diary_id)
 
@@ -425,51 +510,31 @@ async def process_fir_payload(payload: FIRPayload, authenticated_user: Authentic
                 logger.warning(f"PDF disk write error: {e}")
 
         # 3. Vercel Blob. No fallback to the microservice URL: without a Blob URL none is returned.
-        if db_saved:
-            pdf = await asyncio.to_thread(_publish_pdfs, case_id, diary_id)
-        else:
-            url = None
-            try:
-                if pdf_bytes:
-                    url = await asyncio.to_thread(
-                        upload_pdf_to_blob, pdf_bytes, filename,
-                        retries=UPLOAD_RETRIES, cache_max_age=PDF_CACHE_MAX_AGE,
-                    )
-            except Exception as ex:
-                logger.warning(f"Vercel Blob upload failed: {type(ex).__name__}")
-            pdf = {
-                "pdf_download_url": url, "download_url": url, "diary_pdf_url": url,
-                "pdf_status": "current" if url else "failed",
-                "pdf_error": None if url else (
-                    "Upload to Vercel Blob Storage failed." if pdf_bytes else "PDF generation failed."),
-            }
-
-        message = (
-            "Case saved to MongoDB and Case Diary 01 generated successfully."
-            if db_saved else "Case Diary generated (DB save skipped)."
-        )
+        pdf = await asyncio.to_thread(_publish_pdfs, case_id, diary_id)
+        message = "Case saved to MongoDB and Case Diary 01 generated successfully."
         if pdf["pdf_status"] == "failed":
             message += (" The PDF could not be generated." if pdf.get("pdf_error") == "PDF generation failed."
                         else " The PDF could not be uploaded to Blob Storage.")
-            if db_saved:
-                message += " Do not resubmit this request; call retry_pdf_url."
+            message += " Do not resubmit this request; call retry_pdf_url."
 
-        return ApiResponse(
+        response = ApiResponse(
             success=True,
             message=message,
             case_id=case_id,
             diary_id=diary_id,
             db_saved=db_saved,
-            case_diary=_diary_response(diary, payload.summary if db_saved else None),
+            case_diary=_diary_response(diary, payload.summary),
             markdown=md_output,
             **pdf,
         )
-
-    except HTTPException:
-        raise
+        return await asyncio.to_thread(
+            _record_fir, committed_history, response, payload.firNumber, diary_id, case_created,
+        )
+    except HTTPException as exc:
+        raise conversation_error(exc, committed_history)
     except Exception as e:
         logger.error(f"process_fir_payload error: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Internal error: {str(e)}")
+        raise conversation_error(HTTPException(500, f"Internal error: {str(e)}"), committed_history)
 
 
 # ==============================================================================
@@ -565,7 +630,8 @@ def _pdf_response(pdf_bytes: bytes, filename: str) -> Response:
             "success": {"value": {
                 "success": True, "statusCode": 200,
                 "data": [{
-                    "id": "6b0c20daa2d7ce4569c928bc", "status": "ASSIGNED",
+                    "id": "6b0c20daa2d7ce4569c928bc", "conversation_id": "6b1138e3249320690cd61e8d",
+                    "status": "ASSIGNED",
                     "title": "Case 0286/2026", "firNumber": "0286/2026",
                     "firDate": "2026-12-01T00:00:00Z", "firDocument": None,
                     "policeStation": "कसबा", "district": "पूर्णियाँ", "firRegisteredBy": "परीक्षण",
@@ -576,19 +642,25 @@ def _pdf_response(pdf_bytes: bytes, filename: str) -> Response:
                     "summary": "Initial scene inspection.", "casePdfUrl": None, "deletedAt": None,
                     "createdAt": "2026-12-01T08:00:00Z", "updatedAt": "2026-12-01T08:00:00Z",
                 }],
-                "meta": {"total": 1, "page": 1, "limit": 10, "totalPages": 1},
+                "meta": {
+                    "total": 1, "page": 1, "limit": 10, "totalPages": 1,
+                    "has_next": False, "has_previous": False,
+                },
             }},
             "empty": {"value": {
                 "success": True, "statusCode": 200, "data": [],
-                "meta": {"total": 0, "page": 1, "limit": 10, "totalPages": 0},
+                "meta": {
+                    "total": 0, "page": 1, "limit": 10, "totalPages": 0,
+                    "has_next": False, "has_previous": False,
+                },
             }},
         }}}},
     },
 )
 def get_case_list(
     authenticated_user: AuthenticatedUser,
-    page: int = Query(1, ge=1, description="One-based page number"),
-    limit: int = Query(10, ge=1, le=100, description="Maximum number of cases per page"),
+    page: int = Query(1, ge=1, description="One-based page number. Pages beyond the last return an empty array."),
+    limit: int = Query(10, ge=1, le=100, description="Number of cases per page, from 1 to 100."),
 ) -> CaseListResponse:
     """List active cases newest first using Bearer authentication or an accessToken cookie."""
     return list_user_cases(authenticated_user, page, limit)
@@ -809,7 +881,8 @@ _PROGRESS_RESPONSES = {
         "description": (
             "Progress saved. With `pdf_status` = `current`, `pdf_download_url` / `download_url` are the Blob URL "
             "of the cumulative case PDF and `diary_pdf_url` that of the diary which received the entry. "
-            "A null URL comes with `pdf_error` and `retry_pdf_url`; the progress must not be submitted again."
+            "A null URL comes with `pdf_error` and `retry_pdf_url`; the progress must not be submitted again. "
+            "The response includes the resolved `conversation_id`."
         ),
         "content": {"application/json": {"example": {
             "success": True,
@@ -817,6 +890,7 @@ _PROGRESS_RESPONSES = {
             "entry_id": "6b0c0db277098d26f5a3a327",
             "diary_id": "6b0c0db277098d26f5a3a325",
             "case_id": "6b0c0db277098d26f5a3a324",
+            "conversation_id": "692eb1a4f02c71a79e91b001",
             "title": "CCTV फुटेज की खोजबीन",
             "para_number": "(05)",
             "diary_number": "02",
@@ -830,8 +904,13 @@ _PROGRESS_RESPONSES = {
             "pdf_status": "current",
         }}},
     },
-    404: {"description": "Case or diary not found."},
+    404: {"description": "Case, diary, or owned conversation not found."},
+    409: {"description": "Conversation linked to a different case."},
 }
+
+
+class ConversationProgressRequest(AddProgressRequest):
+    conversation_id: ConversationId = Field(None, description=CONVERSATION_HELP)
 
 
 @router.post(
@@ -839,7 +918,7 @@ _PROGRESS_RESPONSES = {
     summary="Add Investigation Progress (Auto-resolves Date-wise Diary)",
     responses=_PROGRESS_RESPONSES,
 )
-def add_case_progress(case_id: str, req: AddProgressRequest, authenticated_user: AuthenticatedUser):
+def add_case_progress(case_id: str, req: ConversationProgressRequest, authenticated_user: AuthenticatedUser):
     """
     Adds an investigation progress entry for `case_id`.
 
@@ -859,7 +938,9 @@ def add_case_progress(case_id: str, req: AddProgressRequest, authenticated_user:
     if not req.progress or not req.progress.strip():
         raise HTTPException(status_code=422, detail="progress cannot be empty or whitespace.")
 
-    _require_case(case_id, authenticated_user)
+    case_doc = _require_case(case_id, authenticated_user)
+    history_case_id = str(case_doc["_id"])
+    history = DiaryHistory.resolve(authenticated_user, getattr(req, "conversation_id", None), case=case_doc)
 
     # --- Auto-generate date and time from server clock (Asia/Kolkata) ---
     try:
@@ -894,7 +975,7 @@ def add_case_progress(case_id: str, req: AddProgressRequest, authenticated_user:
         if pdf["pdf_status"] == "failed":
             message += (" The updated PDF could not be published. Do not resubmit the progress; "
                         "call retry_pdf_url.")
-        return {
+        response = {
             "success": True,
             "message": message,
             "entry_id": str(entry_doc["_id"]),
@@ -909,12 +990,20 @@ def add_case_progress(case_id: str, req: AddProgressRequest, authenticated_user:
             "created_at": entry_doc["createdAt"].isoformat(),
             **pdf,
         }
+        case_ref = {"case_id": history_case_id}
+        entry_ref = {**case_ref, "diary_id": response["diary_id"], "entry_id": response["entry_id"]}
+        return record_result(history, response, f"progress/{response['entry_id']}", history_case_id, [
+            ("user", "progress_request", req.progress, case_ref, {}),
+            ("assistant", "progress_added", message, entry_ref,
+             {key: response[key] for key in ("diary_number", "para_number", "title", "activity_date",
+                                              "activity_time", "pdf_status", "pdf_download_url")}),
+        ])
     except PermissionError as pe:
-        raise HTTPException(status_code=403, detail=str(pe))
+        raise conversation_error(HTTPException(403, str(pe)), history)
     except ValueError as ve:
-        raise HTTPException(status_code=400, detail=str(ve))
+        raise conversation_error(HTTPException(400, str(ve)), history)
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise conversation_error(HTTPException(500, str(e)), history)
 
 
 @router.post(
@@ -922,7 +1011,7 @@ def add_case_progress(case_id: str, req: AddProgressRequest, authenticated_user:
     summary="Add Investigation Progress to a Diary",
     responses=_PROGRESS_RESPONSES,
 )
-def add_diary_progress(diary_id: str, req: AddProgressRequest, authenticated_user: AuthenticatedUser):
+def add_diary_progress(diary_id: str, req: ConversationProgressRequest, authenticated_user: AuthenticatedUser):
     """
     Adds progress to the case of `diary_id`. The entry goes to today's open diary (or, if that
     is locked, the next date's), which may differ from `diary_id`; see `diary_id` in the response.
@@ -1016,11 +1105,18 @@ def update_progress(entry_id: str, req: UpdateProgressRequest, authenticated_use
 # Diary Lock & Digital Signature API
 # ==============================================================================
 
+class ConversationLockRequest(LockDiaryRequest):
+    conversation_id: ConversationId = Field(None, description=CONVERSATION_HELP)
+
+
 @router.post(
     "/diary/{diary_id}/lock",
-    summary="Explicitly Lock Case Diary with Signature"
+    summary="Explicitly Lock Case Diary with Signature",
+    responses={200: {"description": "Diary locked. The response includes the resolved conversation_id."},
+               404: {"description": "Diary or conversation not found"},
+               409: {"description": "Conversation linked to a different case"}},
 )
-def lock_diary(diary_id: str, authenticated_user: AuthenticatedUser, req: Optional[LockDiaryRequest] = None):
+def lock_diary(diary_id: str, authenticated_user: AuthenticatedUser, req: Optional[ConversationLockRequest] = None):
     """
     Explicitly locks a Case Diary. Records timestamp, officer, digital signature,
     and audit trail, making that diary (only) read-only. Later progress goes to the
@@ -1034,18 +1130,29 @@ def lock_diary(diary_id: str, authenticated_user: AuthenticatedUser, req: Option
     The cumulative case PDF and the final diary PDF are then uploaded. If only the upload fails, the diary
     stays locked, `pdf_status` is `failed` and `retry_pdf_url` publishes it.
     """
-    _require_diary(diary_id, authenticated_user)
+    diary_doc = _require_diary(diary_id, authenticated_user)
+    case_id = diary_doc["caseId"]
+    conversation_id = getattr(req, "conversation_id", None)
+    case_doc = _require_case(case_id, authenticated_user)
+    history = None
     try:
-        locked_doc = lock_diary_in_mongodb(
-            diary_id=diary_id,
-            locked_by=authenticated_user,
-            signature_data=req.signature_data if req else None,
-        )
+        with _case_write_lock(case_id):
+            # Avoid creating an empty conversation for a known repeat lock.
+            current = get_diary_from_mongodb(diary_id)
+            if conversation_id is not None or (current and not current.get("isLocked")):
+                history = DiaryHistory.resolve(authenticated_user, conversation_id, case=case_doc)
+            locked_doc = lock_diary_in_mongodb(
+                diary_id=diary_id,
+                locked_by=authenticated_user,
+                signature_data=req.signature_data if req else None,
+            )
+            if history is None:
+                history = DiaryHistory.resolve(authenticated_user, None, case=case_doc)
         pdf = _publish_after_change(locked_doc.get("caseId"), diary_id)
         message = "Case Diary locked successfully."
         if pdf["pdf_status"] == "failed":
             message += " The final PDF could not be published; call retry_pdf_url."
-        return {
+        response = {
             "success": True,
             "message": message,
             "diary_id": diary_id,
@@ -1055,10 +1162,18 @@ def lock_diary(diary_id: str, authenticated_user: AuthenticatedUser, req: Option
             "locking_signature": _serialize_doc(locked_doc.get("lockingSignature")),
             **pdf,
         }
+        refs = {"case_id": case_id, "diary_id": str(locked_doc["_id"])}
+        return record_result(history, response, f"lock/{refs['diary_id']}", case_id, [
+            ("user", "text", "Lock this case diary.", refs, {"action": "diary_lock_request"}),
+            ("assistant", "diary_locked", message, refs,
+             {key: response[key] for key in ("is_locked", "status", "locked_at", "pdf_status", "pdf_download_url")}),
+        ])
+    except HTTPException as exc:
+        raise conversation_error(exc, history)
     except ValueError as ve:
-        raise HTTPException(status_code=400, detail=str(ve))
+        raise conversation_error(HTTPException(400, str(ve)), history)
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise conversation_error(HTTPException(500, str(e)), history)
 
 
 @router.post(
@@ -1130,6 +1245,17 @@ class EvidenceUploadResponse(BaseModel):
     pdf_status: str
     pdf_error: Optional[str] = None
     retry_pdf_url: Optional[str] = None
+    conversation_id: str
+
+
+async def _evidence_conversation_id(
+    request: Request,
+    conversation_id: Optional[str] = Form(None, description=CONVERSATION_HELP),
+):
+    # FastAPI maps an empty form value to None. An explicit empty ID is malformed.
+    if conversation_id is None:
+        conversation_id = (await request.form()).get("conversation_id")
+    return conversation_id
 
 
 @router.post(
@@ -1145,8 +1271,8 @@ class EvidenceUploadResponse(BaseModel):
     responses={200: {"description": "Evidence saved and both diary PDFs published", "model": EvidenceUploadResponse},
                401: {"description": "Invalid or missing authentication"},
                403: {"description": "CSRF validation failed"},
-               404: {"description": "Case not found"},
-               409: {"description": "Evidence was already processed and deleted, or the diary changed"},
+               404: {"description": "Case or conversation not found"},
+               409: {"description": "Evidence was already processed and deleted, the diary changed, or the conversation is linked to a different case"},
                413: {"description": "Evidence file or batch exceeds upload limits"},
                502: {"description": "Evidence saved. Use retry_pdf_url to publish the PDFs.",
                      "model": EvidenceUploadResponse},
@@ -1161,11 +1287,14 @@ def upload_evidence(
         "Use one of " + ", ".join(category.value for category in EvidenceCategory) + ".",
     ),
     description: Optional[str] = Form(None, max_length=MAX_DESCRIPTION_LENGTH),
+    conversation_id: Optional[str] = Depends(_evidence_conversation_id),
 ):
     """Upload one or more files with one matching category per file, in the same order.
     Originals are stored privately and appended to the applicable
     diary before publishing both PDFs. If publishing fails, use retry_pdf_url to recover.
     """
+    if conversation_id is not None:
+        DiaryHistory.resolve(authenticated_user, conversation_id)
     if not ObjectId.is_valid(case_id):
         raise HTTPException(404, "Case not found.")
     try:
@@ -1226,10 +1355,17 @@ def upload_evidence(
             fir_number = str(case.get("firNumber") or "").strip()
             if not fir_number:
                 raise HTTPException(422, "The case does not have an FIR number.")
-            target, records = _store_evidence_upload(
-                case_id, fir_number, authenticated_user, description, validated, base,
-                batch_key,
-            )
+        history = DiaryHistory.resolve(
+            authenticated_user, conversation_id, case=case,
+            creation_request_id=f"case_diary/evidence/{case_id}/{batch_key}",
+        )
+        if new_upload:
+            try:
+                target, records = _store_evidence_upload(
+                    case_id, fir_number, authenticated_user, description, validated, base, batch_key,
+                )
+            except HTTPException as exc:
+                raise conversation_error(exc, history)
 
     selected_diary_id = str(target["_id"])
     if new_upload:
@@ -1250,6 +1386,21 @@ def upload_evidence(
         "evidence": [_serialize_evidence_item(record) for record in records],
         **{key: value for key, value in pdf.items() if key != "download_url"},
     }
+    case_ref = {"case_id": case_id}
+    diary_ref = {**case_ref, "diary_id": selected_diary_id}
+    items = [
+        {"evidence_id": record["evidenceId"], "filename": record["originalFilename"],
+         "category": record["evidenceCategory"]}
+        for record in records
+    ]
+    record_result(history, response, f"evidence/{records[0]['_id']}", case_id, [
+        ("user", "evidence_upload", "Upload evidence.", case_ref,
+         {"description": description, "files": [
+             {"filename": file["originalFilename"], "category": file["category"]} for file in validated
+         ]}),
+        ("assistant", "evidence_added", response["message"], diary_ref,
+         {"evidence": items, "count": len(items), "pdf_status": pdf["pdf_status"]}),
+    ])
     return JSONResponse(status_code=502, content=response) if failed else response
 
 
@@ -1448,51 +1599,6 @@ def get_evidence_details(evidence_id: str, authenticated_user: AuthenticatedUser
     if not doc:
         raise HTTPException(status_code=404, detail="Evidence not found.")
     return {"success": True, "evidence": _evidence_metadata(doc)}
-
-
-# ==============================================================================
-# Chat History APIs (Case-Scoped AI Conversation History)
-# ==============================================================================
-
-@router.post(
-    "/case/{case_id}/chat-history",
-    summary="Save AI Chat Message for a Case"
-)
-def post_case_chat_message(case_id: str, req: ChatMessageRequest, authenticated_user: AuthenticatedUser):
-    """Stores a chat message strictly scoped to `case_id` and `user_id`."""
-    _require_case(case_id, authenticated_user)
-    if req.diary_id:
-        _require_diary(req.diary_id, authenticated_user, case_id=case_id)
-    doc = save_chat_message_to_mongodb(
-        case_id=case_id,
-        role=req.role,
-        content=req.content,
-        user_id=authenticated_user,
-        diary_id=req.diary_id,
-        metadata=req.metadata,
-    )
-    return {"success": True, "message_id": str(doc["_id"]), "record": _serialize_doc(doc)}
-
-
-@router.get(
-    "/case/{case_id}/chat-history",
-    summary="Get AI Chat History for a Case"
-)
-def get_case_chat_history(
-    case_id: str,
-    authenticated_user: AuthenticatedUser,
-    user_id: Optional[str] = Query(None),
-    limit: int = Query(100, ge=1, le=500),
-):
-    """Retrieves AI conversation history strictly for `case_id` without mixing cases."""
-    _require_case(case_id, authenticated_user)
-    docs = get_chat_history_from_mongodb(case_id=case_id, user_id=authenticated_user, limit=limit)
-    return {
-        "success": True,
-        "case_id": case_id,
-        "count": len(docs),
-        "history": [_serialize_doc(d) for d in docs],
-    }
 
 
 # ==============================================================================

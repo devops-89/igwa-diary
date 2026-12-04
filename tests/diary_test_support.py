@@ -79,7 +79,6 @@ class IsolatedDiaryTest(unittest.TestCase):
         self.upload = self.enterContext(patch.object(publisher, "upload_pdf_to_blob", side_effect=self.fake_upload))
         self.delete = self.enterContext(patch.object(publisher, "delete_blob", return_value=True))
         self.download = self.enterContext(patch.object(publisher, "download_blob", side_effect=self.blobs_get))
-        self.enterContext(patch.object(api, "upload_pdf_to_blob", return_value=None))
 
     def fake_upload(self, data, filename, **kwargs):
         assert data.startswith(b"%PDF")

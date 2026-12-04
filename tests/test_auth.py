@@ -72,26 +72,39 @@ class TestCaseDiaryAuth(IsolatedDiaryTest):
                     status = 401 if expected_user is None else 200 if expected_user == user else 404
                     self.assertEqual(client.get(f"{ROOT}/case/{case_id}/diaries",
                                                 headers=headers).status_code, status)
-            path = f"{ROOT}/case/{cases[USER_A]}/chat-history"
+            path = f"{ROOT}/case/{cases[USER_A]}/progress"
             flutter = {
                 "Cookie": f"accessToken={valid_b}; csrf-token=test-flutter-csrf",
                 "Authorization": f"Bearer {valid_b}",
                 "X-CSRF-TOKEN": "test-flutter-csrf",
             }
-            payload = {"role": "user", "content": "Flutter write"}
-            response = client.post(f"{ROOT}/case/{cases[USER_B]}/chat-history",
+            payload = {"progress": "Flutter write"}
+            response = client.post(f"{ROOT}/case/{cases[USER_B]}/progress",
                                    headers=flutter, json=payload)
             self.assertEqual(response.status_code, 200)
-            self.assertEqual(response.json()["record"]["userId"], USER_B)
+            entry = self.db.case_diary_entries.find_one({"_id": ObjectId(response.json()["entry_id"])})
+            self.assertEqual(entry["createdById"], USER_B)
             flutter["Cookie"] = f"accessToken={valid_a}; csrf-token=test-flutter-csrf"
             self.assertEqual(client.post(path, headers=flutter, json=payload).status_code, 404)
             self.assertEqual(client.post(path, headers={"Cookie": f"accessToken={valid_a}",
                                                        "X-CSRF-TOKEN": "test-flutter-csrf"},
                                          json=payload).status_code, 403)
             response = client.post(path, headers={"Authorization": f"Bearer {valid_a}"},
-                                   json={"role": "user", "content": "Bearer-only write"})
+                                   json={"progress": "Bearer-only write"})
             self.assertEqual(response.status_code, 200)
-            self.assertEqual(response.json()["record"]["userId"], USER_A)
+            entry = self.db.case_diary_entries.find_one({"_id": ObjectId(response.json()["entry_id"])})
+            self.assertEqual(entry["createdById"], USER_A)
+
+    def test_legacy_chat_history_routes_are_removed(self):
+        route = "/case/{case_id}/chat-history"
+        self.assertNotIn(ROOT + route, api.app.openapi()["paths"])
+        case_id = self.db.cases.insert_one({"createdById": USER_A}).inserted_id
+        with self.client() as client:
+            for prefix in (ROOT, "/api/python", "/api"):
+                path = prefix + route.format(case_id=case_id)
+                self.assertEqual(client.get(path).status_code, 404)
+                self.assertEqual(client.post(path, json={"role": "user", "content": "Legacy"}).status_code, 404)
+        self.assertEqual(self.db.chat_histories.count_documents({}), 0)
 
     def test_rejects_ambiguous_or_malformed_credentials(self):
         valid = token()
@@ -308,10 +321,6 @@ class TestCaseDiaryAuth(IsolatedDiaryTest):
                 ("PUT", f"/progress/{entry_id}", {"json": {"updated_by": USER_A, "description": "Denied"}}),
                 ("POST", f"/diary/{diary_id}/lock", {"json": {"locked_by": USER_A}}),
                 ("POST", f"/diary/{diary_id}/sync-pdf", {}),
-                ("GET", f"/case/{case_id}/chat-history", {"params": {"user_id": USER_A}}),
-                ("POST", f"/case/{case_id}/chat-history", {"json": {"role": "user", "content": "Denied"}}),
-                ("POST", f"/case/{other['case_id']}/chat-history",
-                 {"json": {"role": "user", "content": "Denied", "diary_id": diary_id}}),
             ):
                 with self.subTest(method=method, path=path):
                     self.assertEqual(b.request(method, ROOT + path, **kwargs).status_code, 404)
@@ -325,11 +334,6 @@ class TestCaseDiaryAuth(IsolatedDiaryTest):
             self.assertEqual(res.status_code, 200, res.text)
             self.assertEqual(res.json()["entry"]["evidenceIds"], [])
             self.assertEqual(res.json()["entry"]["updatedById"], USER_B)
-            chat = a.post(f"{ROOT}/case/{case_id}/chat-history",
-                          json={"role": "user", "content": "Mine", "user_id": USER_B})
-            self.assertEqual(chat.json()["record"]["userId"], USER_A)
-            history = a.get(f"{ROOT}/case/{case_id}/chat-history", params={"user_id": USER_B})
-            self.assertEqual(history.json()["count"], 1)
             locked = a.post(f"{ROOT}/diary/{diary_id}/lock", json={"locked_by": USER_B})
             self.assertEqual(locked.status_code, 200, locked.text)
             self.assertEqual(locked.json()["locking_signature"]["officerId"], USER_A)

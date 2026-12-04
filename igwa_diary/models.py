@@ -530,6 +530,9 @@ class CaseDiaryResponse(BaseModel):
 
 class CaseListItem(BaseModel):
     id: str
+    conversation_id: Optional[str] = Field(
+        ..., description="The caller's most recently active conversation for this case, if any.",
+    )
     status: Optional[str]
     title: Optional[str]
     firNumber: Optional[str]
@@ -558,6 +561,8 @@ class CaseListMeta(BaseModel):
     page: int
     limit: int
     totalPages: int
+    has_next: bool
+    has_previous: bool
 
 
 class CaseListResponse(BaseModel):
@@ -620,15 +625,6 @@ class UpdateProgressRequest(BaseModel):
 class LockDiaryRequest(BaseModel):
     """Request schema to explicitly lock/close a Case Diary with digital signature."""
     signature_data: Optional[str] = Field(None, description="Digital signature string, hash, or base64 image")
-
-
-class ChatMessageRequest(BaseModel):
-    """Request schema to record a chat history message scoped to a case & user."""
-    user_id: Optional[str] = Field(None, description="User / Investigating Officer ID")
-    role: str = Field(..., description="Message role: user | assistant | system")
-    content: str = Field(..., description="Message text")
-    diary_id: Optional[str] = Field(None, description="Optional associated diary ID")
-    metadata: Optional[Dict[str, Any]] = Field(default_factory=dict, description="Optional extra metadata")
 
 
 # ==============================================================================

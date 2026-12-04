@@ -48,7 +48,7 @@ def _iso_date(value: Any) -> Optional[str]:
         return None
 
 
-def _case_list_item(case: dict, summaries: dict) -> CaseListItem:
+def _case_list_item(case: dict, summaries: dict, conversation_id: Optional[str]) -> CaseListItem:
     case_id = str(case["_id"])
     pdf_url = case.get("casePdfUrl")
     try:
@@ -58,6 +58,7 @@ def _case_list_item(case: dict, summaries: dict) -> CaseListItem:
         pdf_url = None
     return CaseListItem(
         id=case_id,
+        conversation_id=conversation_id,
         status=_text(case.get("status")),
         title=_text(case.get("title")),
         firNumber=_text(case.get("firNumber")),
@@ -86,26 +87,50 @@ def list_user_cases(user_id: str, page: int, limit: int) -> CaseListResponse:
     db = get_db()
     query = case_access_filter(user_id)
     total = db["cases"].count_documents(query)
+    total_pages = (total + limit - 1) // limit
     offset = (page - 1) * limit
     cases = list(db["cases"].find(query, {"rawFirMetadata": 0}).sort(
         [("createdAt", -1), ("_id", -1)],
     ).skip(offset).limit(limit)) if offset < total else []
 
     summaries = {}
+    conversation_ids = {}
     if cases:
-        case_ids = [value for case in cases for value in (case["_id"], str(case["_id"]))]
+        case_ids = [str(case["_id"]) for case in cases]
+        diary_case_ids = [value for case in cases for value in (case["_id"], str(case["_id"]))]
         first_diaries = db["case_diaries"].find({
-            "$or": [{"caseId": {"$in": case_ids}}, {"case": {"$in": case_ids}}],
+            "$or": [{"caseId": {"$in": diary_case_ids}}, {"case": {"$in": diary_case_ids}}],
             "diaryNo": {"$in": [1, "1", "01"]},
             "deletedAt": None,
             "summary": {"$exists": True},
         }, {"caseId": 1, "case": 1, "summary": 1}).sort("_id", 1)
         for diary in first_diaries:
             summaries.setdefault(str(diary.get("caseId") or diary.get("case")), _text(diary["summary"]))
+        latest_conversations = db["conversations"].aggregate([
+            {"$match": {
+                "case_id": {"$in": case_ids},
+                "user_id": user_id,
+                "is_deleted": False,
+                "$or": [
+                    {"conversation_id": {"$exists": False}},
+                    {"$expr": {"$eq": ["$conversation_id", {"$toString": "$_id"}]}},
+                ],
+            }},
+            {"$sort": {"last_message_at": -1, "_id": -1}},
+            {"$group": {"_id": "$case_id", "conversation_id": {"$first": "$_id"}}},
+        ])
+        conversation_ids = {row["_id"]: str(row["conversation_id"]) for row in latest_conversations}
 
     return CaseListResponse(
         success=True,
         statusCode=200,
-        data=[_case_list_item(case, summaries) for case in cases],
-        meta=CaseListMeta(total=total, page=page, limit=limit, totalPages=(total + limit - 1) // limit),
+        data=[_case_list_item(case, summaries, conversation_ids.get(str(case["_id"]))) for case in cases],
+        meta=CaseListMeta(
+            total=total,
+            page=page,
+            limit=limit,
+            totalPages=total_pages,
+            has_next=page < total_pages,
+            has_previous=total_pages > 0 and page > 1,
+        ),
     )

@@ -282,8 +282,8 @@ class TestDynamicCaseDiary(IsolatedDiaryTest):
             meta, diary_number=num, start_para_number=start_para, diary_date=dt
         )
 
-    def test_end_to_end_progress_lock_evidence_chat_and_complete_pdf(self):
-        """Verify date-wise diaries, continuous numbering, lock enforcement, evidence, chat isolation, & complete PDF."""
+    def test_end_to_end_progress_lock_evidence_and_complete_pdf(self):
+        """Verify date-wise diaries, continuous numbering, locking, evidence, and the complete PDF."""
         from fastapi.testclient import TestClient
         from igwa_diary.api import app
         from igwa_diary.database import get_db
@@ -421,22 +421,12 @@ class TestDynamicCaseDiary(IsolatedDiaryTest):
             self.assertEqual(comp_pdf.headers["content-type"], "application/pdf")
             self.assertTrue(len(comp_pdf.content) > 1000)
 
-            # 7. Chat History scoped strictly to case_id
-            client.post(f"/python/api/case/{case_id}/chat-history", json={
-                "user_id": "IO_TEST", "role": "user", "content": "Case 1 question"
-            })
-            other_case_id = str(ObjectId())
-            ch1 = client.get(f"/python/api/case/{case_id}/chat-history").json()
-            ch_other = client.get(f"/python/api/case/{other_case_id}/chat-history")
-            self.assertEqual(ch1["count"], 1)
-            self.assertEqual(ch_other.status_code, 404)
         finally:
             db = get_db()
             db["cases"].delete_one({"_id": ObjectId(case_id)})
             db["case_diaries"].delete_many({"caseId": case_id})
             db["case_diary_entries"].delete_many({"caseId": case_id})
             db["evidences"].delete_many({"caseId": case_id})
-            db["chat_histories"].delete_many({"caseId": case_id})
 
     def test_progress_api_new_schema(self):
         """Test new progress API: progress-only schema, auto date/time, Gemini title, fallback."""

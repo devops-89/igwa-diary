@@ -116,7 +116,8 @@ class EvidenceTests(IsolatedDiaryTest):
             self.assertEqual(first["evidence"], listing[:1])
             self.assertEqual(batch["evidence"], listing[1:])
             expected_fields = {"success", "message", "case_id", "count", "diary_id", "diary_no",
-                               "diary_date", "evidence", "pdf_download_url", "diary_pdf_url", "pdf_status"}
+                               "diary_date", "evidence", "pdf_download_url", "diary_pdf_url", "pdf_status",
+                               "conversation_id"}
             self.assertEqual(set(first), expected_fields)
             self.assertEqual(set(batch), expected_fields)
             self.assertEqual([item["evidenceCategory"] for item in batch["evidence"]], ["PHOTOGRAPH", "PDF_REPORT"])
@@ -185,7 +186,7 @@ class EvidenceTests(IsolatedDiaryTest):
             body = multipart["schema"]
             fields = schema["components"]["schemas"][body["$ref"].split("/")[-1]]
             self.assertEqual(set(fields["required"]), {"files", "evidence_category"})
-            self.assertEqual(set(fields["properties"]), {"files", "evidence_category", "description"})
+            self.assertEqual(set(fields["properties"]), {"files", "evidence_category", "description", "conversation_id"})
             self.assertEqual(fields["properties"]["files"]["items"], {"type": "string", "format": "binary"})
             category_items = fields["properties"]["evidence_category"]["items"]
             self.assertEqual(category_items["type"], "string")
