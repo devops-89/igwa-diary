@@ -653,3 +653,4 @@ class ParaphraseData(BaseModel):
 class ParaphraseResponse(BaseModel):
     success: bool
     data: ParaphraseData
+    conversation_id: Optional[str] = Field(..., description="The supplied conversation ID, or null for a stateless request.")

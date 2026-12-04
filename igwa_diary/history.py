@@ -155,6 +155,33 @@ class DiaryHistory:
         with get_db().client.start_session() as session:
             return session.with_transaction(callback, write_concern=WriteConcern("majority"))
 
+    def _append(self, key, source, events, session):
+        db = get_db()
+        before = db.conversations.find_one_and_update(
+            self.scope, {"$inc": {"next_sequence": len(events)}},
+            return_document=ReturnDocument.BEFORE, session=session,
+        )
+        if before is None:
+            raise HTTPException(404, "Conversation not found.")
+        at = _now()
+        sequence = before.get("next_sequence", 1)
+        scope = {"conversation_id": self.conversation_id, "user_id": self.user_id}
+        db.messages.insert_many([
+            {**scope, "role": role, "type": kind, "source": source,
+             "status": "completed", "content": content, "references": references,
+             "data": data, "metadata": {}, "request_id": key if offset < 2 else f"{key}/diary",
+             **({"sources": []} if source == "paraphrase" else {}),
+             "sequence_number": sequence + offset, "created_at": at, "updated_at": at}
+            for offset, (role, kind, content, references, data) in enumerate(events)
+        ], session=session)
+        count = db.messages.count_documents({**scope, "status": "completed"}, session=session)
+        activity = {"$max": {"message_count": count, "updated_at": at}}
+        if before.get("last_message_at") is None:
+            activity["$set"] = {"last_message_at": at}
+        else:
+            activity["$max"]["last_message_at"] = at
+        db.conversations.update_one(self.scope, activity, session=session)
+
     def record(self, operation_id, case_id, events):
         """Retry only history. Insert the turn and reconcile activity in one transaction."""
         key = f"case_diary/{operation_id}"
@@ -169,26 +196,7 @@ class DiaryHistory:
             if existing:
                 # Resource-derived IDs replay the original immutable timeline result.
                 return
-            before = db.conversations.find_one_and_update(
-                self.scope, {"$inc": {"next_sequence": len(events)}},
-                return_document=ReturnDocument.BEFORE, session=session,
-            )
-            if before is None:
-                raise HTTPException(404, "Conversation not found.")
-            at = _now()
-            sequence = before.get("next_sequence", 1)
-            db.messages.insert_many([
-                {**scope, "role": role, "type": kind, "source": "case_diary",
-                 "status": "completed", "content": content, "references": references,
-                 "data": data, "metadata": {}, "request_id": key if offset < 2 else f"{key}/diary",
-                 "sequence_number": sequence + offset, "created_at": at, "updated_at": at}
-                for offset, (role, kind, content, references, data) in enumerate(events)
-            ], session=session)
-            count = db.messages.count_documents({**scope, "status": "completed"}, session=session)
-            db.conversations.update_one(
-                self.scope, {"$max": {"message_count": count, "updated_at": at, "last_message_at": at}},
-                session=session,
-            )
+            self._append(key, "case_diary", events, session)
 
         for attempt in range(2):
             try:
@@ -198,6 +206,37 @@ class DiaryHistory:
                 if attempt or isinstance(exc, HTTPException):
                     logger.error("Diary history write failed for %s (%s).", key, type(exc).__name__)
                     return False
+
+    def paraphrase_result(self, request_id, text, session=None):
+        self.owned(session)
+        scope = {
+            "conversation_id": self.conversation_id, "user_id": self.user_id,
+            "request_id": f"paraphrase/{request_id}", "source": "paraphrase",
+            "type": "paraphrase", "status": "completed",
+        }
+        messages = get_db().messages
+        user = messages.find_one({**scope, "role": "user"}, {"content": 1}, session=session)
+        if user is None:
+            return None
+        if user["content"] != text:
+            raise HTTPException(409, "This request_id was already used with different text.")
+        assistant = messages.find_one({**scope, "role": "assistant"}, {"content": 1}, session=session)
+        if assistant is None:
+            raise HTTPException(503, "The paraphrase history could not be confirmed.")
+        return assistant["content"]
+
+    def record_paraphrase(self, request_id, text, result):
+        def write(session):
+            previous = self.paraphrase_result(request_id, text, session)
+            if previous is not None:
+                return previous
+            self._append(f"paraphrase/{request_id}", "paraphrase", [
+                ("user", "paraphrase", text, {}, {}),
+                ("assistant", "paraphrase", result, {}, {}),
+            ], session)
+            return result
+
+        return self.transaction(write)
 
 
 def record_result(history, response, operation_id, case_id, events):

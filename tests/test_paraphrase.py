@@ -1,7 +1,6 @@
 """
 Tests for POST /python/api/paraphrase.
-Gemini is mocked at the network layer, so no API calls or database access happen.
-Requests go straight into the ASGI app, so no extra test dependency is needed.
+Gemini and MongoDB are mocked. Requests go straight into the ASGI app.
 """
 
 import asyncio
@@ -11,10 +10,18 @@ import json
 import os
 import unittest
 import urllib.error
+from concurrent.futures import ThreadPoolExecutor
+from threading import Lock
 from unittest import mock
 
-from diary_test_support import JWT_ENV, token
+from bson import ObjectId
+from fastapi.testclient import TestClient
+from pymongo.errors import OperationFailure
+
+from diary_test_support import IsolatedDiaryTest, JWT_ENV, USER_A, USER_B, token
+from igwa_diary import api
 from igwa_diary.api import app
+from igwa_diary.history import DiaryHistory
 from igwa_diary.models import PARAPHRASE_MAX_CHARS
 
 URL = "/python/api/paraphrase"
@@ -89,7 +96,7 @@ class TestParaphraseSuccess(ParaphraseTestCase):
         self.urlopen.return_value = gemini_paraphrase(rewritten)
         status, body = post({"text": source})
         self.assertEqual(status, 200)
-        self.assertEqual(body, {"success": True, "data": {"paraphrased_text": rewritten}})
+        self.assertEqual(body, {"success": True, "conversation_id": None, "data": {"paraphrased_text": rewritten}})
         # The text reaches Gemini unaltered.
         self.assertIn(json.dumps(source, ensure_ascii=False), self.sent_prompt())
         self.assertEqual(self.urlopen.call_count, 1)
@@ -133,6 +140,116 @@ class TestParaphraseSuccess(ParaphraseTestCase):
     def test_max_length_accepted(self):
         self.urlopen.return_value = gemini_paraphrase("ok")
         self.assertEqual(post({"text": "क" * PARAPHRASE_MAX_CHARS})[0], 200)
+
+    def test_explicit_null_skips_history(self):
+        self.urlopen.return_value = gemini_paraphrase("Rewritten.")
+        status, body = post({"text": "Original.", "conversation_id": None})
+        self.assertEqual(status, 200)
+        self.assertIsNone(body["conversation_id"])
+        self.db.assert_not_called()
+
+
+class TestParaphraseHistory(IsolatedDiaryTest):
+    def setUp(self):
+        super().setUp()
+        self.cid = self.db.conversations.insert_one({
+            "user_id": USER_A, "is_deleted": False, "message_count": 0,
+            "next_sequence": 1, "last_message_at": None,
+        }).inserted_id
+        self.rewrite = self.enterContext(mock.patch.object(api, "paraphrase_text", return_value="Rewritten."))
+
+    def test_owned_conversation_persists_and_replays(self):
+        body = {"text": " Original. ", "conversation_id": str(self.cid), "request_id": "retry-1"}
+        with TestClient(app, headers={"Authorization": f"Bearer {token()}"}) as client:
+            first = client.post(URL, json=body)
+            self.assertEqual(first.status_code, 200, first.text)
+            self.assertEqual(first.json(), {
+                "success": True, "conversation_id": str(self.cid), "data": {"paraphrased_text": "Rewritten."},
+            })
+            self.assertEqual(client.post(URL, json=body).json(), first.json())
+            self.assertEqual(client.post(URL, json={**body, "text": "Different."}).status_code, 409)
+            spec = client.get("/openapi.json").json()
+            response = spec["components"]["schemas"]["ParaphraseResponse"]
+            self.assertIn("conversation_id", response["required"])
+            self.assertIn({"type": "null"}, response["properties"]["conversation_id"]["anyOf"])
+        self.rewrite.assert_called_once_with("Original.")
+        messages = list(self.db.messages.find().sort("sequence_number", 1))
+        self.assertEqual([(row["role"], row["content"]) for row in messages],
+                         [("user", " Original. "), ("assistant", "Rewritten.")])
+        for sequence, row in enumerate(messages, 1):
+            self.assertEqual((row["user_id"], row["conversation_id"]), (USER_A, self.cid))
+            self.assertEqual((row["source"], row["type"], row["status"]), ("paraphrase", "paraphrase", "completed"))
+            self.assertEqual((row["sequence_number"], row["request_id"]), (sequence, "paraphrase/retry-1"))
+            self.assertEqual((row["data"], row["references"], row["sources"], row["metadata"]), ({}, {}, [], {}))
+        doc = self.db.conversations.find_one()
+        self.assertEqual((doc["message_count"], doc["next_sequence"]), (2, 3))
+        self.assertEqual(doc["last_message_at"], messages[1]["created_at"])
+        self.assertEqual(doc["updated_at"], doc["last_message_at"])
+
+    def test_inaccessible_conversations_rejected_before_generation(self):
+        deleted = self.db.conversations.insert_one({"user_id": USER_A, "is_deleted": True}).inserted_id
+        foreign = self.db.conversations.insert_one({"user_id": USER_B, "is_deleted": False}).inserted_id
+        with self.client() as client:
+            for value in ("", "invalid", 123, str(ObjectId()), str(deleted), str(foreign)):
+                with self.subTest(value=value):
+                    response = client.post(URL, json={"text": "Original.", "conversation_id": value})
+                    self.assertEqual(response.status_code, 404, response.text)
+        self.rewrite.assert_not_called()
+        self.assertEqual(self.db.messages.count_documents({}), 0)
+
+    def test_linked_cookie_request_still_requires_csrf(self):
+        with TestClient(app) as client:
+            cookie = {"Cookie": f"accessToken={token()}"}
+            body = {"text": "Original.", "conversation_id": str(self.cid)}
+            self.assertEqual(client.post(URL, json=body).status_code, 401)
+            self.assertEqual(client.post(URL, json=body, headers=cookie).status_code, 403)
+            self.rewrite.assert_not_called()
+            response = client.post(URL, json=body, headers={**cookie, "X-CSRF-Protection": "1"})
+            self.assertEqual(response.status_code, 200, response.text)
+
+    def test_generation_and_transaction_failures_do_not_report_success(self):
+        initial = self.db.conversations.find_one()
+        body = {"text": "Original.", "conversation_id": str(self.cid)}
+        with self.client() as client:
+            self.rewrite.side_effect = api.ParaphraseError(503, "Unavailable.")
+            self.assertEqual(client.post(URL, json=body).status_code, 503)
+            self.rewrite.side_effect = None
+            # Mongomock has no transactions. Simulate the driver's rollback after
+            # a failure at the final write, once both messages have been inserted.
+            def rollback(callback):
+                try:
+                    return callback(None)
+                except OperationFailure:
+                    self.assertEqual(self.db.messages.count_documents({}), 2)
+                    self.db.messages.delete_many({})
+                    self.db.conversations.replace_one({"_id": self.cid}, initial)
+                    raise
+            with mock.patch.object(DiaryHistory, "transaction", side_effect=rollback), \
+                    mock.patch.object(self.db.conversations, "update_one", side_effect=OperationFailure("write failed")):
+                response = client.post(URL, json=body)
+            self.assertEqual(response.status_code, 503, response.text)
+        self.assertEqual(self.db.messages.count_documents({}), 0)
+        self.assertEqual(self.db.conversations.find_one(), initial)
+
+    def test_concurrent_requests_and_retries_use_unique_sequences(self):
+        # Serialize mock transactions to model MongoDB's write conflict handling.
+        lock = Lock()
+        def transaction(callback):
+            with lock:
+                return callback(None)
+        def send(key):
+            with self.client() as client:
+                return client.post(URL, json={
+                    "text": f"Original {key}.", "conversation_id": str(self.cid), "request_id": str(key),
+                }).status_code
+        with mock.patch.object(DiaryHistory, "transaction", side_effect=transaction):
+            with ThreadPoolExecutor(max_workers=4) as executor:
+                self.assertEqual(list(executor.map(send, [1, 1, 2, 3])), [200] * 4)
+        rows = list(self.db.messages.find().sort("sequence_number", 1))
+        self.assertEqual([doc["sequence_number"] for doc in rows], list(range(1, 7)))
+        self.assertEqual([doc["role"] for doc in rows], ["user", "assistant"] * 3)
+        doc = self.db.conversations.find_one()
+        self.assertEqual((doc["message_count"], doc["next_sequence"]), (6, 7))
 
 
 class TestParaphraseValidation(ParaphraseTestCase):

@@ -28,7 +28,9 @@ import logging
 import datetime
 import zoneinfo
 from typing import Dict, Tuple
+from uuid import uuid4
 from bson import ObjectId
+from bson.errors import BSONError
 from pymongo.errors import PyMongoError
 
 try:
@@ -1621,20 +1623,43 @@ class _NoInputEchoRoute(AuthenticatedRoute):
         return _handle
 
 
-async def paraphrase(req: ParaphraseRequest):
+class ConversationParaphraseRequest(ParaphraseRequest):
+    conversation_id: ConversationId = Field(
+        None, description="Existing owned conversation. Omit or send null to paraphrase without saving history.",
+    )
+    request_id: Optional[str] = Field(
+        None, min_length=1, max_length=128, description="Reuse the same ID with the same text to retry a saved turn.",
+    )
+
+
+async def paraphrase(req: ConversationParaphraseRequest, authenticated_user: AuthenticatedUser):
     """
     Rewrites `text` (Hindi, English or mixed) in professional police documentation
     language using Gemini and returns it in the same response.
     """
     try:
-        result = await asyncio.to_thread(paraphrase_text, req.text.strip())
-    except ParaphraseError as e:
-        raise HTTPException(status_code=e.status_code, detail=e.message)
-    except Exception as e:
-        # Log the exception type only: messages may contain the text or the API key.
-        logger.error(f"paraphrase error: {type(e).__name__}")
-        raise HTTPException(status_code=500, detail="Internal error while paraphrasing.")
-    return ParaphraseResponse(success=True, data=ParaphraseData(paraphrased_text=result))
+        history = None
+        result = None
+        if req.conversation_id is not None:
+            history = DiaryHistory(authenticated_user, ObjectId(req.conversation_id))
+            request_id = req.request_id or uuid4().hex
+            result = await asyncio.to_thread(history.paraphrase_result, request_id, req.text)
+        if result is None:
+            try:
+                result = await asyncio.to_thread(paraphrase_text, req.text.strip())
+            except ParaphraseError as e:
+                raise HTTPException(status_code=e.status_code, detail=e.message) from None
+            except Exception as e:
+                logger.error("Paraphrase error (%s).", type(e).__name__)
+                raise HTTPException(status_code=500, detail="Internal error while paraphrasing.") from None
+            if history is not None:
+                result = await asyncio.to_thread(history.record_paraphrase, request_id, req.text, result)
+    except (PyMongoError, BSONError) as e:
+        logger.error("Paraphrase history could not be confirmed (%s).", type(e).__name__)
+        raise HTTPException(503, "The paraphrase history could not be confirmed.") from None
+    return ParaphraseResponse(
+        success=True, data=ParaphraseData(paraphrased_text=result), conversation_id=req.conversation_id,
+    )
 
 
 router.add_api_route(
@@ -1643,6 +1668,9 @@ router.add_api_route(
     methods=["POST"],
     response_model=ParaphraseResponse,
     summary="Paraphrase Text (Gemini)",
+    responses={404: {"description": "Conversation not found"},
+               409: {"description": "Inconsistent conversation or conflicting request ID"},
+               503: {"description": "Paraphrase service or conversation history unavailable"}},
     route_class_override=_NoInputEchoRoute,
 )
 

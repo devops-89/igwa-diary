@@ -794,10 +794,14 @@ curl -X POST http://localhost:8000/python/api/paraphrase \
 ```
 
 ```json
-{ "success": true, "data": { "paraphrased_text": "..." } }
+{ "success": true, "conversation_id": null, "data": { "paraphrased_text": "..." } }
 ```
 
-`text` is 1 to 5000 characters. The service keeps the language and script, adds no facts, and treats instructions inside the text as plain text. Stateless: no database access, and the text is neither stored nor logged; validation errors never echo it back. Errors: 422 invalid input, 429 Gemini rate limit, 502 invalid model output, 503 not configured or unavailable (only Gemini is supported), 504 timeout.
+`text` is 1 to 5000 characters. The service keeps the language and script, adds no facts, and treats instructions inside the text as plain text. Validation errors never echo the submitted text.
+
+Supply an owned `conversation_id` to save both texts as a completed turn in the existing conversation. The response returns that same ID. Omit it or send `null` for a stateless response with `conversation_id: null`. Reuse an optional `request_id` with the same text to replay a committed turn without adding messages. Reusing the key with different text returns HTTP `409`. Inaccessible conversations return `404`. History writes require MongoDB transaction support and return `503` if persistence cannot be confirmed.
+
+Gemini errors retain their existing status codes, including `429` for rate limits, `502` for invalid model output, `503` for unavailability, and `504` for timeouts.
 
 ---
 
@@ -1219,7 +1223,7 @@ Tuning: each PDF render starts a Chromium process; allow roughly 300 MB RAM per 
 
 ## 19. Testing
 
-The tests are isolated: **no live MongoDB, Blob or Gemini is contacted.** `tests/diary_test_support.py` replaces MongoDB with `mongomock`, replaces Vercel Blob with in-memory fakes, makes `urllib.request.urlopen` fail with "Offline test", and uses a test-only signing secret. `test_paraphrase.py` mocks `urlopen` and fails if the database is touched.
+The tests are isolated: **no live MongoDB, Blob or Gemini is contacted.** `tests/diary_test_support.py` replaces MongoDB with `mongomock`, replaces Vercel Blob with in-memory fakes, makes `urllib.request.urlopen` fail with "Offline test", and uses a test-only signing secret. `test_paraphrase.py` mocks Gemini and verifies the stateless and history-backed paths.
 
 ```bash
 pip install -r requirements.txt -r tests/requirements.txt
