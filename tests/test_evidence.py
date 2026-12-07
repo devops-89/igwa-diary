@@ -5,6 +5,7 @@ import io
 import struct
 import wave
 import zipfile
+from base64 import b64encode
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -20,7 +21,7 @@ from pymongo.errors import OperationFailure
 from reportlab.pdfgen.canvas import Canvas
 
 from diary_test_support import (
-    EVIDENCE_BLOB_ORIGIN, EVIDENCE_BLOB_TOKEN, ORIGIN, PUBLIC_BLOB_ORIGIN, IsolatedDiaryTest, USER_B,
+    EVIDENCE_BLOB_ORIGIN, EVIDENCE_BLOB_TOKEN, ORIGIN, PUBLIC_BLOB_ORIGIN, IsolatedDiaryTest, USER_A, USER_B,
 )
 from igwa_diary import api, database, publisher
 from igwa_diary.evidence import EVIDENCE_STATEMENTS
@@ -117,7 +118,7 @@ class EvidenceTests(IsolatedDiaryTest):
             self.assertEqual(batch["evidence"], listing[1:])
             expected_fields = {"success", "message", "case_id", "count", "diary_id", "diary_no",
                                "diary_date", "evidence", "pdf_download_url", "diary_pdf_url", "pdf_status",
-                               "conversation_id"}
+                               "case_pdf_url", "case_pdf_status", "conversation_id"}
             self.assertEqual(set(first), expected_fields)
             self.assertEqual(set(batch), expected_fields)
             self.assertEqual([item["evidenceCategory"] for item in batch["evidence"]], ["PHOTOGRAPH", "PDF_REPORT"])
@@ -195,7 +196,7 @@ class EvidenceTests(IsolatedDiaryTest):
             self.assertEqual([(param["name"], param["in"], param["required"])
                               for param in operation["parameters"]], [("case_id", "path", True)])
 
-    def test_individual_publish_failure_returns_null_pdf_urls_and_retry(self):
+    def test_individual_publish_failure_keeps_current_cumulative_url_and_retry(self):
         with self.client() as client, patch.object(api, "publish_diary_pdf", side_effect=ValueError("render failure")):
             case_id = self.create(client)["case_id"]
             failure = self.upload_batch(client, case_id, "OTHER", [("note.txt", b"Sample note", "text/plain")])
@@ -203,12 +204,53 @@ class EvidenceTests(IsolatedDiaryTest):
             response = failure.json()
             self.assertFalse(response["success"])
             self.assertEqual(response["pdf_status"], "failed")
-            self.assertTrue(all(response[key] is None for key in ("pdf_download_url", "diary_pdf_url")))
+            self.assertIsNone(response["diary_pdf_url"])
+            self.assertEqual(response["pdf_download_url"], response["case_pdf_url"])
+            self.assertEqual(response["case_pdf_status"], "current")
+            self.assertEqual(response["case_pdf_url"], database.latest_case_pdf_url(case_id))
             self.assertTrue(self.db.cases.find_one({"_id": ObjectId(case_id)})["casePdfUrl"])
             self.assertEqual(self.db.evidences.count_documents({}), 1)
         with self.client() as client:
             self.assertEqual(client.post(response["retry_pdf_url"]).json()["pdf_status"], "current")
             self.assertEqual(self.db.evidences.count_documents({}), 1)
+
+    def test_case_publish_fence_rejects_a_snapshot_after_a_concurrent_mutation_starts(self):
+        with self.client() as client:
+            created = self.create(client)
+            case_id = created["case_id"]
+            case, models, final_urls = database.load_case_pdf_parts(case_id)
+            fingerprint = database.case_pdf_fingerprint(models, final_urls)
+            with database.changing_case_pdf_content(case_id):
+                with self.assertRaisesRegex(ValueError, "Another change"):
+                    with database.changing_case_pdf_content(case_id):
+                        self.fail("A second writer entered an active case")
+                self.assertIsNone(database.latest_case_pdf_url(case_id))
+                self.assertFalse(database.save_published_case_pdf(case, case["casePdfUrl"], fingerprint))
+            self.assertFalse(database.save_published_case_pdf(case, case["casePdfUrl"], fingerprint))
+            self.assertEqual(database.latest_case_pdf_url(case_id), created["case_pdf_url"])
+
+    def test_cumulative_upload_failure_keeps_the_new_individual_url(self):
+        with self.client() as client:
+            created = self.create(client)
+            case_id = created["case_id"]
+
+            def upload_individual_only(pdf, filename, **options):
+                if "_complete_" in filename:
+                    return None
+                return self.fake_upload(pdf, filename, **options)
+
+            self.upload.side_effect = upload_individual_only
+            failure = self.upload_batch(client, case_id, "OTHER", [("note.txt", b"Sample note", "text/plain")])
+            self.assertEqual(failure.status_code, 502)
+            result = failure.json()
+            self.assertIsNone(result["case_pdf_url"])
+            self.assertIsNone(result["pdf_download_url"])
+            self.assertEqual(result["case_pdf_status"], "failed")
+            self.assertEqual(result["diary_pdf_url"], self.db.case_diaries.find_one({
+                "_id": ObjectId(result["diary_id"]),
+            })["pdfUrl"])
+            self.assertIn(result["diary_pdf_url"], self.blobs)
+            self.assertIsNone(database.latest_case_pdf_url(case_id))
 
     def test_categories_and_multifile_batches(self):
         with self.client() as client:
@@ -457,6 +499,96 @@ class EvidenceTests(IsolatedDiaryTest):
             schema = client.get("/openapi.json").json()["components"]["schemas"]["CompleteDiaryEvidenceRef"]
             self.assertNotIn("preview", schema["properties"])
 
+    def test_current_cumulative_pdf_keeps_locked_pages_and_later_evidence_in_order(self):
+        from pypdf import PdfReader
+
+        def pages(url):
+            return PdfReader(io.BytesIO(self.blobs[url])).pages
+
+        def assert_current(result):
+            self.assertEqual(result["case_pdf_status"], "current")
+            self.assertEqual(result["case_pdf_url"], result["pdf_download_url"])
+            self.assertNotEqual(result["case_pdf_url"], result["diary_pdf_url"])
+            stored = self.db.cases.find_one({"_id": ObjectId(result.get("case_id", case_id))})
+            self.assertEqual(result["case_pdf_url"], stored["casePdfUrl"])
+
+        with self.client() as client:
+            case = self.create(client)
+            case_id, first_id = case["case_id"], case["diary_id"]
+            assert_current(case)
+            first = self.upload_ok(client, case_id, "PHOTOGRAPH", [
+                ("first-scene.png", image_bytes(), "image/png"),
+            ])
+            assert_current(first)
+            old_case, old_models, old_final_urls = database.load_case_pdf_parts(case_id)
+            self.db.users.insert_one({"_id": ObjectId(USER_A), "firstName": "PDF Test Name"})
+            signature = "data:image/png;base64," + b64encode(image_bytes((140, 40))).decode("ascii")
+            locked_one = client.post(f"{ROOT}/diary/{first_id}/lock", json={"signature_data": signature}).json()
+            assert_current(locked_one)
+            first_pages = pages(locked_one["diary_pdf_url"])
+            self.assertGreaterEqual(sum(len(page.images) for page in first_pages), 2)
+            self.assertIn("PDF Test Name", "\n".join(page.extract_text() for page in first_pages))
+            first_rows = database.get_entries_for_diary_from_mongodb(first_id)
+
+            progress = client.post(f"{ROOT}/case/{case_id}/progress", json={
+                "progress": "Synthetic progress in the second diary.",
+            })
+            self.assertEqual(progress.status_code, 200, progress.text)
+            progress = progress.json()
+            assert_current(progress)
+            self.assertNotEqual(first_id, progress["diary_id"])
+            self.assertEqual(progress["download_url"], progress["case_pdf_url"])
+
+            second = self.upload_ok(client, case_id, "OTHER", [
+                ("second-diary.txt", b"Synthetic evidence", "text/plain"),
+            ])
+            assert_current(second)
+            second_id = second["diary_id"]
+            self.assertEqual(progress["diary_id"], second_id)
+            locked_two = client.post(f"{ROOT}/diary/{second_id}/lock", json={}).json()
+            assert_current(locked_two)
+            second_pages = pages(locked_two["diary_pdf_url"])
+            second_rows = database.get_entries_for_diary_from_mongodb(second_id)
+
+            with patch("igwa_diary.database.open", side_effect=OSError("Locked preview offline"), create=True):
+                third = self.upload_ok(client, case_id, "OTHER", [
+                    ("third-diary.txt", b"Later synthetic evidence", "text/plain"),
+                ])
+            assert_current(third)
+            merged = pages(third["case_pdf_url"])
+            final_pages = [*first_pages, *second_pages]
+            self.assertGreater(len(merged), len(final_pages))
+            for expected, actual in zip(final_pages, merged):
+                self.assertEqual(actual.get_contents().get_data(), expected.get_contents().get_data())
+                self.assertEqual(actual.extract_text(), expected.extract_text())
+            tail = "\n".join(page.extract_text() for page in merged[len(final_pages):])
+            self.assertIn("third-diary.txt", tail)
+            self.assertIn("0286", "\n".join(page.extract_text() for page in merged))
+            second_text = "\n".join(page.extract_text() for page in second_pages)
+            self.assertIn("second-diary.txt", second_text)
+            self.assertIn("Synthetic progress in the second diary.", second_text)
+            self.assertEqual(database.get_entries_for_diary_from_mongodb(first_id), first_rows)
+            self.assertEqual(database.get_entries_for_diary_from_mongodb(second_id), second_rows)
+            self.assertFalse(database.save_published_case_pdf(
+                old_case, first["case_pdf_url"],
+                database.case_pdf_fingerprint(old_models, old_final_urls),
+            ))
+
+            diaries = client.get(f"{ROOT}/case/{case_id}/diaries").json()
+            self.assertEqual(diaries["case_pdf_url"], third["case_pdf_url"])
+            self.assertEqual(diaries["pdf_download_url"], third["case_pdf_url"])
+            self.assertEqual([item["diary_pdf_url"] for item in diaries["diaries"]],
+                             [locked_one["diary_pdf_url"], locked_two["diary_pdf_url"], third["diary_pdf_url"]])
+            detail = client.get(f"{ROOT}/diary/{third['diary_id']}").json()
+            self.assertEqual(detail["pdf_download_url"], third["diary_pdf_url"])
+            self.assertEqual(detail["download_url"], third["diary_pdf_url"])
+            self.assertEqual(detail["case_pdf_url"], third["case_pdf_url"])
+            listed = next(item for item in client.get(f"{ROOT}/cases").json()["data"] if item["id"] == case_id)
+            self.assertEqual(listed["case_pdf_url"], third["case_pdf_url"])
+            self.assertEqual(listed["casePdfUrl"], third["case_pdf_url"])
+            with self.client(USER_B) as other:
+                self.assertEqual(other.get(f"{ROOT}/case/{case_id}/diaries").status_code, 404)
+
     def test_locked_diary_replay_does_not_replace_its_pdf(self):
         with self.client() as client:
             case = self.create(client)
@@ -540,6 +672,12 @@ class EvidenceTests(IsolatedDiaryTest):
             failed_pdf = failure.json()
             self.assertEqual(failed_pdf["evidence"][0]["evidenceId"], "FIR/0286/2026-EVE-03")
             self.assertEqual(failed_pdf["pdf_status"], "failed")
+            self.assertEqual(failed_pdf["case_pdf_status"], "failed")
+            self.assertIsNone(failed_pdf["case_pdf_url"])
+            self.assertIsNone(client.get(f"{ROOT}/case/{case_id}/diaries").json()["case_pdf_url"])
+            listed = client.get(f"{ROOT}/cases").json()["data"][0]
+            self.assertIsNone(listed["case_pdf_url"])
+            self.assertIsNone(listed["casePdfUrl"])
             self.assertFalse(self.delete.called)
             self.assertEqual(self.db.cases.find_one({"_id": ObjectId(case_id)})["casePdfUrl"],
                              previous["pdf_download_url"])

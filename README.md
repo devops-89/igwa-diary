@@ -557,7 +557,7 @@ curl -X POST http://localhost:8000/python/api/process-fir-payload \
 
 Notes:
 
-- `pdf_download_url` / `download_url` is the **cumulative case PDF**; `diary_pdf_url` is this diary's PDF.
+- `case_pdf_url`, `pdf_download_url`, and `download_url` point to the current **cumulative Case Diary PDF**. `diary_pdf_url` points to the affected Diary's individual PDF. The progress and lock responses use the same fields.
 - **Repeated FIR** (same number, police station and district for this user): nothing is written, `diary_reused` is `true`, and the latest diary is returned.
 - **PDF failure** (case saved): `pdf_status: "failed"`, `pdf_error`, `retry_pdf_url`. Do **not** resubmit; call `retry_pdf_url`.
 - **Database down**: `db_saved: false`, `case_id` and `diary_id` may be null, message ends "(DB save skipped)".
@@ -592,7 +592,7 @@ page exists before the requested page.
 }
 ```
 
-Multilingual fields (`{en, hi, org}`) are flattened (preferring `hi`). `summary` is that of Diary 01. `casePdfUrl` is shown only if it is a Vercel Blob URL.
+Multilingual fields (`{en, hi, org}`) are flattened (preferring `hi`). `summary` is that of Diary 01. `case_pdf_url` and its compatibility alias `casePdfUrl` carry the current cumulative Vercel Blob URL. Both are `null` when `case_pdf_status` is `outdated`.
 `conversation_id` is the caller's most recently active, non-deleted conversation for the case, or `null` when none exists.
 
 The [database index inventory](DATABASE_ANALYSIS.md#indexes-present) lists single-field case
@@ -619,10 +619,11 @@ db.cases.createIndex({ assignedToId: 1, createdById: 1, deletedAt: 1, createdAt:
     "summary": "Initial FIR registered.",
     "status": "LOCKED", "is_locked": true, "locked_at": "2025-11-20T12:30:00",
     "entry_count": 3, "para_range": "(01) - (03)",
-    "pdf_url": "https://....pdf", "download_url": "https://....pdf", "pdf_status": "current",
+    "diary_pdf_url": "https://....pdf", "pdf_url": "https://....pdf", "download_url": "https://....pdf", "pdf_status": "current",
     "created_at": "...", "updated_at": "..."
   }],
   "case_pdf_url": "https://....pdf",
+  "pdf_download_url": "https://....pdf",
   "case_pdf_status": "current"
 }
 ```
@@ -775,7 +776,7 @@ curl -X POST http://localhost:8000/python/api/$CASE_ID/evidence/upload \
 }
 ```
 
-If the evidence is saved but the PDFs cannot be published, the status is **502**, `success` is `false`, the evidence list is still returned, the URLs are `null` and `retry_pdf_url` is set. **Repeat the identical request** (same files, same order, same description) to continue: it is recognised and not stored twice.
+If evidence is saved but either PDF fails to publish, the response is **502** with `success: false`, the saved evidence list, and `retry_pdf_url`. `case_pdf_url` and `pdf_download_url` return the same current cumulative URL, or `null` when `case_pdf_status` is `failed`. `diary_pdf_url` returns the affected Diary's URL if it published successfully. Repeating an identical upload reuses the saved evidence batch.
 
 Other statuses: 404 case not found, 409, 413 (over 50 MB per file or 100 MB per batch), 422 (bad type, extension mismatch, empty file, category count mismatch), 503 (storage or `BASE_URL` not available).
 
@@ -801,7 +802,7 @@ curl -X POST http://localhost:8000/python/api/paraphrase \
 
 Supply an owned `conversation_id` to save both texts as a completed turn in the existing conversation. The response returns that same ID. Omit it or send `null` for a stateless response with `conversation_id: null`. Reuse an optional `request_id` with the same text to replay a committed turn without adding messages. Reusing the key with different text returns HTTP `409`. Inaccessible conversations return `404`. History writes require MongoDB transaction support and return `503` if persistence cannot be confirmed.
 
-Gemini errors retain their existing status codes, including `429` for rate limits, `502` for invalid model output, `503` for unavailability, and `504` for timeouts.
+If Gemini fails or returns no usable text, the response is HTTP `200` with the original input in `data.paraphrased_text`, including its whitespace. The service logs the provider failure internally. A linked conversation saves the fallback through the same history and replay path as a successful rewrite.
 
 ---
 
@@ -857,6 +858,7 @@ Ids are stored both as strings (`caseId`, `caseDiaryId`) and, for the Mongoose r
 | `deletedAt` | Date / null | Soft delete |
 | `rawFirMetadata` | object | Full parsed `FIRMetadata` (used to rebuild the diary and PDF) |
 | `casePdfUrl`, `casePdfFingerprint`, `supersededCasePdfUrls` | | Bookkeeping of the cumulative PDF |
+| `casePdfContentRevision`, `casePdfPendingWrites` | | Case-level publication guard for concurrent Diary mutations |
 | `evidenceSequence` | int | Last evidence number issued (never reused) |
 | `__v` | int | Mongoose version key |
 
@@ -922,7 +924,7 @@ The OCR itself happens **in the mobile app / OCR team's pipeline**. This service
 | Feature | Model | Failure behaviour |
 |---|---|---|
 | Progress title (`POST .../progress`) | Gemini, `generateContent`, `temperature 0.2`, max 30 tokens, 25 s timeout | **Fallback title** (fixed Hindi text). Never fails the request. |
-| Paraphrase (`POST /paraphrase`) | Gemini, JSON output | **No fallback text.** A clear 429/502/503/504 is returned. |
+| Paraphrase (`POST /paraphrase`) | Gemini, JSON output | Returns the original input unchanged when Gemini fails. |
 | FIR text extraction (`extract_metadata()` library function only) | Gemini / OpenAI / Groq / OpenRouter | Falls back to the rule-based `FIRExtractor` (regex), transparently. **Not called by any API endpoint.** |
 
 Model selection: `LLM_MODEL` if set, else `gemini-1.5-flash` (Gemini), `llama-3.3-70b-versatile` (Groq) or `gpt-4o-mini` (others). The provider comes from `LLM_PROVIDER`, or is guessed from which key is set (`AIza...` means Gemini, `gsk_...` means Groq). Keys are never logged; the Gemini key travels in the request URL, so do not enable HTTP-level debug logging in production.
@@ -1118,7 +1120,7 @@ The diary is published first so the cumulative PDF can copy a freshly locked dia
 | Blob delete | 2 attempts |
 | Signed link request (private evidence) | none for GET, 2 attempts for the POST |
 | Publish after a concurrent change | up to 3 rounds |
-| Gemini title / paraphrase | none (title has a fallback; paraphrase reports the error) |
+| Gemini title / paraphrase | none (title uses its local fallback; paraphrase returns the original input) |
 | MongoDB | driver defaults, 5 s server selection |
 
 ### 16.3 Logging

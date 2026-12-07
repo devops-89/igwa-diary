@@ -18,6 +18,8 @@ from igwa_diary.database import (
     get_db,
     load_diary_snapshot,
     current_pdf_url,
+    finalized_pdf_url,
+    latest_case_pdf_url,
     save_published_pdf,
     forget_superseded_pdf,
     load_case_pdf_parts,
@@ -105,12 +107,13 @@ def publish_diary_pdf(diary_id: str, *, preserve_locked: bool = False) -> str:
 def publish_case_pdf(case_id: str) -> str:
     """Same as publish_diary_pdf, for the cumulative PDF holding every diary of the case."""
     case_id = str(case_id)
-    return _publish_locked(f"case {case_id}", lambda: _case_target(case_id))
+    return _publish_locked(f"case {case_id}", lambda: _case_target(case_id),
+                           verify=lambda: latest_case_pdf_url(case_id))
 
 
 def _diary_target(diary_id: str, *, preserve_locked: bool = False) -> _Target:
     diary_doc, case_doc, entries = load_diary_snapshot(diary_id)
-    current_url = current_pdf_url(diary_doc, entries)
+    current_url = finalized_pdf_url(diary_doc, entries) or current_pdf_url(diary_doc, entries)
     locked = preserve_locked and diary_doc.get("isLocked")
     if locked and not current_url:
         raise PdfPublishError("The locked diary PDF must be published through PDF recovery.")
@@ -136,7 +139,7 @@ def _case_target(case_id: str) -> _Target:
     # The published pages of locked diaries are final: they are copied into the cumulative PDF,
     # and only the other diaries are rendered (the same rule as GET .../complete-diary/pdf).
     case_doc, models, final_urls = load_case_pdf_parts(case_id)
-    fingerprint = case_pdf_fingerprint(models)
+    fingerprint = case_pdf_fingerprint(models, final_urls)
 
     def render():
         return (render_case_pdf(models, final_urls),
@@ -153,13 +156,22 @@ def _case_target(case_id: str) -> _Target:
     )
 
 
-def _publish_locked(key: str, load: Callable[[], _Target]) -> str:
+def _publish_locked(
+    key: str, load: Callable[[], _Target], *, verify: Optional[Callable[[], Optional[str]]] = None,
+) -> str:
     with _publish_locks_guard:
         lock = _publish_locks.setdefault(key, threading.Lock())
     if not lock.acquire(timeout=_LOCK_WAIT_SECONDS):
         raise PdfPublishError("Another PDF upload for this record is still running.")
     try:
-        return _publish(load)
+        for _ in range(_MAX_ROUNDS if verify else 1):
+            url = _publish(load)
+            if verify is None:
+                return url
+            current = verify()
+            if current:
+                return current
+        raise PdfPublishError("The content kept changing while the PDF was being published.")
     except PdfPublishError:
         raise
     except Exception as e:

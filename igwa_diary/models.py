@@ -551,6 +551,8 @@ class CaseListItem(BaseModel):
     casePreview: Optional[str]
     summary: Optional[str]
     casePdfUrl: Optional[str]
+    case_pdf_url: Optional[str]
+    case_pdf_status: str
     deletedAt: Optional[str]
     createdAt: Optional[str]
     updatedAt: Optional[str]
@@ -577,6 +579,8 @@ class ApiResponse(BaseModel):
     message:          str
     case_id:          Optional[str]              = Field(None, description="MongoDB _id of the saved Case document")
     diary_id:         Optional[str]              = Field(None, description="MongoDB _id of the saved Case Diary document")
+    case_pdf_url:     Optional[str]              = Field(None, description="Vercel Blob URL of the current cumulative case PDF")
+    case_pdf_status:  Optional[str]              = Field(None, description="current | failed")
     pdf_download_url: Optional[str]              = Field(None, description="Vercel Blob URL of the cumulative case PDF (null if the upload failed)")
     download_url:     Optional[str]              = Field(None, description="Alias for pdf_download_url")
     diary_pdf_url:    Optional[str]              = Field(None, description="Vercel Blob URL of this diary's own PDF")

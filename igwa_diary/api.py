@@ -57,7 +57,7 @@ from igwa_diary.storage import upload_evidence_blob, sign_evidence_blob_url, del
 from igwa_diary.formatters.pdf_formatter import PdfRenderError
 from igwa_diary.publisher import (
     final_diary_pdf, render_case_pdf,
-    publish_diary_pdf, publish_case_pdf, blob_pdf_filename, PdfPublishError, PdfUploadError,
+    publish_diary_pdf, publish_case_pdf, blob_pdf_filename, PdfPublishError,
 )
 from igwa_diary.llm_client import generate_progress_title, paraphrase_text, ParaphraseError
 from igwa_diary.database import (
@@ -68,11 +68,9 @@ from igwa_diary.database import (
     create_case_diary_once,
     find_case_for_fir,
     _fir_creation_lock,
-    load_case_snapshot,
     load_case_pdf_parts,
     finalized_pdf_url,
-    case_pdf_fingerprint,
-    current_case_pdf_url,
+    latest_case_pdf_url,
     get_diary_from_mongodb,
     get_case_from_mongodb,
     get_entries_for_diary_from_mongodb,
@@ -81,6 +79,7 @@ from igwa_diary.database import (
     lock_diary_in_mongodb,
     current_pdf_url,
     _case_write_lock,
+    changing_case_pdf_content,
     get_or_create_diary_for_date,
     reserve_evidence_numbers,
     save_evidence_batch,
@@ -227,10 +226,10 @@ def _publish_pdfs(case_id: str, diary_id: str, *, preserve_locked: bool = False)
             reason = str(e) if isinstance(e, PdfPublishError) else "The PDF could not be published."
             logger.warning(f"{kind} PDF not published for {kind} {record_id}: {reason}")
             errors.append(reason)
-            if isinstance(e, PdfUploadError):
-                break  # storage is unavailable: do not make the client wait through it twice
 
     fields: Dict[str, Any] = {
+        "case_pdf_url": urls["case"],
+        "case_pdf_status": "current" if urls["case"] else "failed",
         "pdf_download_url": urls["case"],
         "download_url": urls["case"],
         "diary_pdf_url": urls["diary"],
@@ -249,11 +248,7 @@ def _publish_after_change(case_id: str, diary_id: str) -> Dict[str, Any]:
 
 def _case_pdf_fields(case_id: str) -> Dict[str, Any]:
     """Read-only view of the cumulative PDF: its URL only while it is current."""
-    try:
-        case, models = load_case_snapshot(str(case_id))
-        url = current_case_pdf_url(case, case_pdf_fingerprint(models))
-    except Exception:
-        url = None
+    url = latest_case_pdf_url(str(case_id))
     return {"case_pdf_url": url, "case_pdf_status": "current" if url else "outdated"}
 
 
@@ -340,7 +335,9 @@ def _existing_diary_response(case_id: str, diary_doc: Dict[str, Any]) -> ApiResp
     diary_id = str(diary_doc["_id"])
     case_doc = get_case_from_mongodb(case_id)
     entries = get_entries_for_diary_from_mongodb(diary_id)
-    diary = build_case_diary_model_from_db(case_doc, diary_doc, entries)
+    diary = build_case_diary_model_from_db(
+        case_doc, diary_doc, entries, include_evidence_preview=not finalized_pdf_url(diary_doc, entries),
+    )
     return ApiResponse(
         success=True,
         message=(
@@ -353,7 +350,7 @@ def _existing_diary_response(case_id: str, diary_doc: Dict[str, Any]) -> ApiResp
         diary_reused=True,
         case_diary=_diary_response(diary, diary_doc.get("summary")),
         markdown=get_diary_markdown(diary, include_checklist=True),
-        **_publish_pdfs(case_id, diary_id),
+        **_publish_pdfs(case_id, diary_id, preserve_locked=True),
     )
 
 
@@ -641,7 +638,8 @@ def _pdf_response(pdf_bytes: bytes, filename: str) -> Response:
                     "incidentDate": "2026-12-01T00:00:00Z", "incidentLocation": None,
                     "assignedToId": "111111111111111111111111", "assignedAt": "2026-12-01T08:00:00Z",
                     "assignedById": "111111111111111111111111", "casePreview": None,
-                    "summary": "Initial scene inspection.", "casePdfUrl": None, "deletedAt": None,
+                    "summary": "Initial scene inspection.", "casePdfUrl": None,
+                    "case_pdf_url": None, "case_pdf_status": "outdated", "deletedAt": None,
                     "createdAt": "2026-12-01T08:00:00Z", "updatedAt": "2026-12-01T08:00:00Z",
                 }],
                 "meta": {
@@ -684,7 +682,7 @@ def list_case_diaries(case_id: str, authenticated_user: AuthenticatedUser):
         for d in db["case_diaries"].find({"caseId": str(case_id), "deletedAt": None}).sort("diaryNo", 1):
             d_id = str(d["_id"])
             entries = get_entries_for_diary_from_mongodb(d_id)
-            pdf_url = current_pdf_url(d, entries)
+            pdf_url = finalized_pdf_url(d, entries) or current_pdf_url(d, entries)
             diaries.append({
                 "diary_id": d_id,
                 "case_id": d.get("caseId"),
@@ -698,13 +696,15 @@ def list_case_diaries(case_id: str, authenticated_user: AuthenticatedUser):
                 "entry_count": len(entries),
                 "para_range": f"{entries[0].get('paraNumber')} - {entries[-1].get('paraNumber')}" if entries else None,
                 "pdf_url": pdf_url,
+                "diary_pdf_url": pdf_url,
                 "download_url": pdf_url,
                 "pdf_status": "current" if pdf_url else "outdated",
                 "created_at": d.get("createdAt").isoformat() if isinstance(d.get("createdAt"), datetime.datetime) else d.get("createdAt"),
                 "updated_at": d.get("updatedAt").isoformat() if isinstance(d.get("updatedAt"), datetime.datetime) else d.get("updatedAt"),
             })
+        case_pdf = _case_pdf_fields(case_id)
         return {"success": True, "case_id": case_id, "count": len(diaries), "diaries": diaries,
-                **_case_pdf_fields(case_id)}
+                "pdf_download_url": case_pdf["case_pdf_url"], **case_pdf}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -742,7 +742,7 @@ def get_diary_details(diary_id: str, authenticated_user: AuthenticatedUser):
             "updated_at": e.get("updatedAt").isoformat() if isinstance(e.get("updatedAt"), datetime.datetime) else e.get("updatedAt"),
         })
 
-    pdf_url = current_pdf_url(diary_doc, entry_docs)
+    pdf_url = finalized_pdf_url(diary_doc, entry_docs) or current_pdf_url(diary_doc, entry_docs)
     return {
         "success": True,
         "diary_id": str(diary_doc["_id"]),
@@ -756,6 +756,7 @@ def get_diary_details(diary_id: str, authenticated_user: AuthenticatedUser):
         "locked_at": diary_doc.get("lockedAt").isoformat() if isinstance(diary_doc.get("lockedAt"), datetime.datetime) else diary_doc.get("lockedAt"),
         "locking_signature": _serialize_doc(diary_doc.get("lockingSignature")),
         "pdf_download_url": pdf_url,
+        "diary_pdf_url": pdf_url,
         "download_url": pdf_url,
         "pdf_status": "current" if pdf_url else "outdated",
         **_case_pdf_fields(diary_doc.get("caseId")),
@@ -881,8 +882,8 @@ def get_complete_case_diary_pdf_endpoint(case_id: str, authenticated_user: Authe
 _PROGRESS_RESPONSES = {
     200: {
         "description": (
-            "Progress saved. With `pdf_status` = `current`, `pdf_download_url` / `download_url` are the Blob URL "
-            "of the cumulative case PDF and `diary_pdf_url` that of the diary which received the entry. "
+            "Progress saved. `case_pdf_url`, `pdf_download_url` and `download_url` give the current cumulative "
+            "case PDF. `diary_pdf_url` gives the PDF of the diary which received the entry. "
             "A null URL comes with `pdf_error` and `retry_pdf_url`; the progress must not be submitted again. "
             "The response includes the resolved `conversation_id`."
         ),
@@ -900,6 +901,8 @@ _PROGRESS_RESPONSES = {
             "activity_date": "29/11/26",
             "activity_time": "14:30:05",
             "created_at": "2026-11-29T09:00:05.123000",
+            "case_pdf_url": "https://STORE_ID.public.blob.vercel-storage.com/case_diaries/case_diary_0086_2026_complete_6b0c0db277098d26f5a3a324-UNIQUE_SUFFIX.pdf",
+            "case_pdf_status": "current",
             "pdf_download_url": "https://STORE_ID.public.blob.vercel-storage.com/case_diaries/case_diary_0086_2026_complete_6b0c0db277098d26f5a3a324-UNIQUE_SUFFIX.pdf",
             "download_url": "https://STORE_ID.public.blob.vercel-storage.com/case_diaries/case_diary_0086_2026_complete_6b0c0db277098d26f5a3a324-UNIQUE_SUFFIX.pdf",
             "diary_pdf_url": "https://STORE_ID.public.blob.vercel-storage.com/case_diaries/case_diary_0086_2026_6b0c0db277098d26f5a3a325-UNIQUE_SUFFIX.pdf",
@@ -1243,6 +1246,8 @@ class EvidenceUploadResponse(BaseModel):
     count: int
     evidence: list[EvidenceUploadItem]
     pdf_download_url: Optional[str]
+    case_pdf_url: Optional[str]
+    case_pdf_status: str
     diary_pdf_url: Optional[str]
     pdf_status: str
     pdf_error: Optional[str] = None
@@ -1372,10 +1377,12 @@ def upload_evidence(
     selected_diary_id = str(target["_id"])
     if new_upload:
         _invalidate_diary_pdf_cache(selected_diary_id)
-    pdf = _publish_pdfs(case_id, selected_diary_id, preserve_locked=True)
+    # A new upload was committed while the target was open. If it locked before
+    # publication, either request can publish its final snapshot. Replays reuse it.
+    pdf = _publish_pdfs(case_id, selected_diary_id, preserve_locked=not new_upload)
     failed = bool(pdf.get("pdf_error"))
     if failed:
-        pdf.update(pdf_status="failed", pdf_download_url=None, download_url=None, diary_pdf_url=None)
+        pdf["pdf_status"] = "failed"
     response = {
         "success": not failed,
         "message": ("Evidence saved. Use retry_pdf_url to complete PDF publication."
@@ -1460,9 +1467,10 @@ def _store_evidence_upload(case_id, fir_number, user_id, description, files, bas
             datetime.timezone(datetime.timedelta(hours=5, minutes=30)),
         )
         day = local_time.strftime("%d/%m/%y")
-        target, _ = get_or_create_diary_for_date(case_id, day, user_id=user_id)
         try:
-            save_evidence_batch(records, target)
+            with changing_case_pdf_content(case_id):
+                target, _ = get_or_create_diary_for_date(case_id, day, user_id=user_id)
+                save_evidence_batch(records, target)
         except PyMongoError as exc:
             if exc.has_error_label("UnknownTransactionCommitResult"):
                 cleanup = False
@@ -1635,7 +1643,7 @@ class ConversationParaphraseRequest(ParaphraseRequest):
 async def paraphrase(req: ConversationParaphraseRequest, authenticated_user: AuthenticatedUser):
     """
     Rewrites `text` (Hindi, English or mixed) in professional police documentation
-    language using Gemini and returns it in the same response.
+    language using Gemini. Returns the original text if paraphrasing fails.
     """
     try:
         history = None
@@ -1647,11 +1655,12 @@ async def paraphrase(req: ConversationParaphraseRequest, authenticated_user: Aut
         if result is None:
             try:
                 result = await asyncio.to_thread(paraphrase_text, req.text.strip())
-            except ParaphraseError as e:
-                raise HTTPException(status_code=e.status_code, detail=e.message) from None
+            except ParaphraseError:
+                # The Gemini client has already logged the provider failure.
+                result = req.text
             except Exception as e:
-                logger.error("Paraphrase error (%s).", type(e).__name__)
-                raise HTTPException(status_code=500, detail="Internal error while paraphrasing.") from None
+                logger.warning("Unexpected paraphrase provider error (%s).", type(e).__name__)
+                result = req.text
             if history is not None:
                 result = await asyncio.to_thread(history.record_paraphrase, request_id, req.text, result)
     except (PyMongoError, BSONError) as e:
@@ -1670,7 +1679,7 @@ router.add_api_route(
     summary="Paraphrase Text (Gemini)",
     responses={404: {"description": "Conversation not found"},
                409: {"description": "Inconsistent conversation or conflicting request ID"},
-               503: {"description": "Paraphrase service or conversation history unavailable"}},
+               503: {"description": "Conversation history unavailable"}},
     route_class_override=_NoInputEchoRoute,
 )
 

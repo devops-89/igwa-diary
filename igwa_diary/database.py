@@ -17,9 +17,10 @@ import inspect
 import json
 import threading
 import unicodedata
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from typing import Optional, Dict, Any, Tuple, List
 from bson import ObjectId
+from urllib.parse import urlsplit
 import pymongo
 from pymongo import MongoClient
 
@@ -742,6 +743,28 @@ def _case_write_lock(case_id: str):
         return _case_locks.setdefault(str(case_id), threading.RLock())
 
 
+@contextmanager
+def changing_case_pdf_content(case_id: str):
+    """Serialize case content writes across processes and fence cumulative publication."""
+    cases = get_db()["cases"]
+    query = {"_id": ObjectId(case_id)}
+    started = cases.update_one(
+        {**query, "casePdfPendingWrites": {"$in": [0, None]}},
+        {"$inc": {"casePdfContentRevision": 1}, "$set": {"casePdfPendingWrites": 1}},
+    )
+    if not started.matched_count and cases.find_one(query, {"_id": 1}):
+        raise ValueError("Another change to this case is in progress. Retry the request.")
+    try:
+        yield
+    finally:
+        if started.matched_count:
+            try:
+                cases.update_one(query, {"$set": {"casePdfPendingWrites": 0}})
+            except pymongo.errors.PyMongoError:
+                # The mutation may already be committed, including references to uploaded evidence.
+                logger.exception("Could not clear a pending PDF mutation for case %s", case_id)
+
+
 def _serialized_per_case(case_id_of):
     """Runs a function under the write lock of the case named by its first argument."""
     def decorate(fn):
@@ -750,7 +773,8 @@ def _serialized_per_case(case_id_of):
         @functools.wraps(fn)
         def wrapper(*args, **kwargs):
             key = args[0] if args else kwargs[first_name]
-            with _case_write_lock(case_id_of(key)):
+            case_id = case_id_of(key)
+            with _case_write_lock(case_id), changing_case_pdf_content(case_id):
                 return fn(*args, **kwargs)
         return wrapper
     return decorate
@@ -1485,14 +1509,18 @@ def save_published_pdf(diary: Dict[str, Any], url: str) -> bool:
     }}
     if is_blob_url(previous) and previous != url:
         update["$addToSet"] = {"supersededPdfUrls": previous}
-    result = get_db()["case_diaries"].update_one(
-        {
-            "_id": diary["_id"],
-            "contentRevision": revision if revision else {"$in": [0, None]},
-            "pdfUrl": previous,
-        },
-        update,
-    )
+    case_id = str(diary.get("caseId"))
+    # Finalized URLs are themselves inputs to the cumulative PDF's fingerprint.
+    fence = changing_case_pdf_content(case_id) if diary.get("isLocked") else nullcontext()
+    with _case_write_lock(case_id), fence:
+        result = get_db()["case_diaries"].update_one(
+            {
+                "_id": diary["_id"],
+                "contentRevision": revision if revision else {"$in": [0, None]},
+                "pdfUrl": previous,
+            },
+            update,
+        )
     return result.matched_count == 1
 
 
@@ -1511,7 +1539,9 @@ def load_case_snapshot(case_id: str) -> Tuple[Dict[str, Any], List[CaseDiary]]:
     return case, models
 
 
-def load_case_pdf_parts(case_id: str) -> Tuple[Dict[str, Any], List[CaseDiary], List[Optional[str]]]:
+def load_case_pdf_parts(
+    case_id: str, *, include_evidence_preview: bool = True,
+) -> Tuple[Dict[str, Any], List[CaseDiary], List[Optional[str]]]:
     """load_case_snapshot plus, for each diary, the URL of its final PDF if it has one."""
     db = get_db()
     with _case_write_lock(case_id):
@@ -1520,8 +1550,9 @@ def load_case_pdf_parts(case_id: str) -> Tuple[Dict[str, Any], List[CaseDiary], 
             raise ValueError("Case not found.")
         diaries = list(
             db["case_diaries"].find({"caseId": str(case_id), "deletedAt": None})
-            .sort([("diaryNo", 1), ("createdAt", 1)])
+            .sort([("createdAt", 1), ("_id", 1)])
         )
+        diaries.sort(key=lambda diary: int(diary.get("diaryNo", 1)))
         if not diaries:
             raise ValueError("No diaries found for this case.")
         models, final_urls = [], []
@@ -1530,21 +1561,55 @@ def load_case_pdf_parts(case_id: str) -> Tuple[Dict[str, Any], List[CaseDiary], 
                 db["case_diary_entries"]
                 .find({"caseDiaryId": str(d["_id"]), "deletedAt": None}).sort("entryNumber", 1)
             )
-            models.append(build_case_diary_model_from_db(case, d, entries))
-            final_urls.append(finalized_pdf_url(d, entries))
+            final_url = finalized_pdf_url(d, entries)
+            models.append(build_case_diary_model_from_db(
+                case, d, entries, include_evidence_preview=include_evidence_preview and not final_url,
+            ))
+            final_urls.append(final_url)
     return case, models, final_urls
 
 
-def case_pdf_fingerprint(models: List[CaseDiary]) -> str:
+def case_pdf_fingerprint(models: List[CaseDiary], final_urls: List[Optional[str]]) -> str:
     """Identifies the exact content a cumulative PDF is rendered from."""
-    content = json.dumps([m.model_dump() for m in models], sort_keys=True, ensure_ascii=False, default=str)
+    parts = []
+    for model, final_url in zip(models, final_urls):
+        if final_url:
+            parts.append(final_url)
+            continue
+        diary = model.model_dump()
+        for entry in diary["entries"]:
+            for evidence in entry["evidence_refs"] or []:
+                # The immutable evidence reference identifies the stored preview.
+                evidence.pop("preview", None)
+        parts.append(diary)
+    content = json.dumps(parts, sort_keys=True, ensure_ascii=False, default=str)
     return hashlib.sha256(content.encode("utf-8")).hexdigest()
 
 
 def current_case_pdf_url(case: Dict[str, Any], fingerprint: str) -> Optional[str]:
     """The stored cumulative Blob URL if it shows the case's latest content, otherwise None."""
     url = case.get("casePdfUrl")
-    return url if is_blob_url(url) and case.get("casePdfFingerprint") == fingerprint else None
+    return url if (
+        not case.get("casePdfPendingWrites")
+        and case.get("casePdfFingerprint") == fingerprint
+        and is_blob_url(url)
+        and "@" not in urlsplit(url).netloc
+    ) else None
+
+
+def latest_case_pdf_url(case_id: str) -> Optional[str]:
+    try:
+        case, models, final_urls = load_case_pdf_parts(case_id, include_evidence_preview=False)
+        url = current_case_pdf_url(case, case_pdf_fingerprint(models, final_urls))
+        if url and get_db()["cases"].find_one({
+            "_id": case["_id"], "casePdfUrl": url,
+            "casePdfContentRevision": case.get("casePdfContentRevision"),
+            "casePdfPendingWrites": {"$in": [0, None]},
+        }, {"_id": 1}):
+            return url
+        return None
+    except ValueError:
+        return None
 
 
 def save_published_case_pdf(case: Dict[str, Any], url: str, fingerprint: str) -> bool:
@@ -1554,14 +1619,23 @@ def save_published_case_pdf(case: Dict[str, Any], url: str, fingerprint: str) ->
     The replaced Blob URL is queued for deletion in the same atomic write.
     """
     previous = case.get("casePdfUrl")
+    if case.get("casePdfPendingWrites"):
+        return False
     update: Dict[str, Any] = {"$set": {"casePdfUrl": url, "casePdfFingerprint": fingerprint}}
     if is_blob_url(previous) and previous != url:
         update["$addToSet"] = {"supersededCasePdfUrls": previous}
     case_id = str(case["_id"])
     with _case_write_lock(case_id):
-        if case_pdf_fingerprint(load_case_snapshot(case_id)[1]) != fingerprint:
+        _, models, final_urls = load_case_pdf_parts(case_id, include_evidence_preview=False)
+        if case_pdf_fingerprint(models, final_urls) != fingerprint:
             return False
-        result = get_db()["cases"].update_one({"_id": case["_id"], "casePdfUrl": previous}, update)
+        result = get_db()["cases"].update_one(
+            {"_id": case["_id"], "casePdfUrl": previous,
+             "casePdfFingerprint": case.get("casePdfFingerprint"),
+             "casePdfContentRevision": case.get("casePdfContentRevision"),
+             "casePdfPendingWrites": {"$in": [0, None]}},
+            update,
+        )
     return result.matched_count == 1
 
 

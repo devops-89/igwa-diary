@@ -16,7 +16,7 @@ CASE_FIELDS = {
     "id", "conversation_id", "status", "title", "firNumber", "firDate", "firDocument", "policeStation", "district",
     "firRegisteredBy", "accusedPersons", "legalSections", "incidentDate", "incidentLocation",
     "assignedToId", "assignedAt", "assignedById", "casePreview", "summary", "casePdfUrl",
-    "deletedAt", "createdAt", "updatedAt",
+    "deletedAt", "createdAt", "updatedAt", "case_pdf_url", "case_pdf_status",
 }
 
 
@@ -138,6 +138,10 @@ class CaseListTests(IsolatedDiaryTest):
             self.assertEqual(created.status_code, 200, created.text)
             saved = created.json()
             case_id = saved["case_id"]
+            current = next(item for item in client.get(CASES).json()["data"] if item["id"] == case_id)
+            self.assertEqual(current["casePdfUrl"], saved["pdf_download_url"])
+            self.assertEqual(current["case_pdf_url"], saved["case_pdf_url"])
+            self.assertEqual(current["case_pdf_status"], "current")
             self.db.case_diaries.insert_one({
                 "caseId": case_id, "diaryNo": 2, "summary": "Later diary",
             })
@@ -158,7 +162,9 @@ class CaseListTests(IsolatedDiaryTest):
             self.assertEqual(items[case_id]["conversation_id"], saved["conversation_id"])
             self.assertIsNone(items[str(legacy)]["conversation_id"])
             self.assertEqual(items[case_id]["summary"], summary)
-            self.assertEqual(items[case_id]["casePdfUrl"], saved["pdf_download_url"])
+            self.assertIsNone(items[case_id]["casePdfUrl"])
+            self.assertIsNone(items[case_id]["case_pdf_url"])
+            self.assertEqual(items[case_id]["case_pdf_status"], "outdated")
             self.assertEqual(items[case_id]["policeStation"], "कसबा")
             old = items[str(legacy)]
             self.assertEqual(old["summary"], "")

@@ -207,13 +207,27 @@ class TestParaphraseHistory(IsolatedDiaryTest):
             response = client.post(URL, json=body, headers={**cookie, "X-CSRF-Protection": "1"})
             self.assertEqual(response.status_code, 200, response.text)
 
-    def test_generation_and_transaction_failures_do_not_report_success(self):
+    def test_provider_failure_saves_and_replays_one_fallback_turn(self):
+        original = "  Original.\n"
+        body = {"text": original, "conversation_id": str(self.cid), "request_id": "fallback-1"}
+        self.rewrite.side_effect = api.ParaphraseError(503, "Unavailable.")
+        with self.client() as client:
+            first = client.post(URL, json=body)
+            self.assertEqual(first.status_code, 200)
+            self.assertEqual(first.json(), {
+                "success": True, "conversation_id": str(self.cid), "data": {"paraphrased_text": original},
+            })
+            self.assertEqual(client.post(URL, json=body).json(), first.json())
+        self.rewrite.assert_called_once_with("Original.")
+        messages = self.db.messages.find().sort("sequence_number", 1)
+        self.assertEqual([(row["role"], row["content"]) for row in messages],
+                         [("user", original), ("assistant", original)])
+
+    def test_transaction_failure_after_provider_fallback_still_returns_503(self):
         initial = self.db.conversations.find_one()
         body = {"text": "Original.", "conversation_id": str(self.cid)}
         with self.client() as client:
             self.rewrite.side_effect = api.ParaphraseError(503, "Unavailable.")
-            self.assertEqual(client.post(URL, json=body).status_code, 503)
-            self.rewrite.side_effect = None
             # Mongomock has no transactions. Simulate the driver's rollback after
             # a failure at the final write, once both messages have been inserted.
             def rollback(callback):
@@ -290,14 +304,14 @@ class TestParaphraseValidation(ParaphraseTestCase):
 
 class TestParaphraseGeminiFailures(ParaphraseTestCase):
 
-    def assert_failure(self, expected_status):
+    def assert_fallback(self):
+        original = f"  {SECRET_TEXT}\n"
         with self.assertLogs("igwa_diary", level="WARNING") as logs:
-            status, payload = post({"text": SECRET_TEXT})
-        self.assertEqual(status, expected_status)
-        self.assertEqual(set(payload), {"detail"})
-        exposed = json.dumps(payload) + "\n".join(logs.output)
-        self.assertNotIn(SECRET_TEXT, exposed)
-        self.assertNotIn(FAKE_KEY, exposed)
+            status, payload = post({"text": original})
+        self.assertEqual(status, 200)
+        self.assertEqual(payload, {"success": True, "conversation_id": None, "data": {"paraphrased_text": original}})
+        self.assertNotIn(SECRET_TEXT, "\n".join(logs.output))
+        self.assertNotIn(FAKE_KEY, json.dumps(payload) + "\n".join(logs.output))
         self.db.assert_not_called()
 
     def http_error(self, code):
@@ -307,11 +321,11 @@ class TestParaphraseGeminiFailures(ParaphraseTestCase):
         for error in (TimeoutError(), urllib.error.URLError(TimeoutError()),
                       self.http_error(504), self.http_error(408)):
             self.urlopen.side_effect = error
-            self.assert_failure(504)
+            self.assert_fallback()
 
     def test_rate_limit(self):
         self.urlopen.side_effect = self.http_error(429)
-        self.assert_failure(429)
+        self.assert_fallback()
 
     def test_unavailable(self):
         for error in (self.http_error(400), self.http_error(403), self.http_error(404),
@@ -319,7 +333,7 @@ class TestParaphraseGeminiFailures(ParaphraseTestCase):
                       urllib.error.URLError(OSError("no network")), ConnectionResetError(),
                       http.client.IncompleteRead(b"")):
             self.urlopen.side_effect = error
-            self.assert_failure(503)
+            self.assert_fallback()
 
     def test_invalid_responses(self):
         replies = [
@@ -333,26 +347,26 @@ class TestParaphraseGeminiFailures(ParaphraseTestCase):
         texts = ["plain text, not JSON", '{"paraphrased_text": "cut off', '{"other": "x"}', '["x"]', ""]
         for fake in [gemini_reply(r) for r in replies] + [gemini_text(t) for t in texts]:
             self.urlopen.return_value = fake
-            self.assert_failure(502)
+            self.assert_fallback()
 
     def test_empty_response(self):
         for value in ("", "   ", None, 5):
             self.urlopen.return_value = gemini_paraphrase(value)
-            self.assert_failure(502)
+            self.assert_fallback()
 
     def test_missing_api_key(self):
         with mock.patch.dict(os.environ, {"GEMINI_API_KEY": "", "OPENAI_API_KEY": "", "GROQ_API_KEY": ""}):
-            self.assert_failure(503)
+            self.assert_fallback()
         self.urlopen.assert_not_called()
 
     def test_non_gemini_provider_is_not_called(self):
         with mock.patch.dict(os.environ, {"LLM_PROVIDER": "openai"}):
-            self.assert_failure(503)
+            self.assert_fallback()
         self.urlopen.assert_not_called()
 
     def test_unexpected_internal_error(self):
         self.urlopen.side_effect = RuntimeError(f"{SECRET_TEXT} {FAKE_KEY}")
-        self.assert_failure(500)
+        self.assert_fallback()
 
 
 if __name__ == "__main__":

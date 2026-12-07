@@ -2,13 +2,11 @@
 
 import datetime
 from typing import Any, Optional
-from urllib.parse import urlsplit
 
 from bson import ObjectId
 
-from igwa_diary.database import case_access_filter, get_db, parse_date_flexible
+from igwa_diary.database import case_access_filter, get_db, latest_case_pdf_url, parse_date_flexible
 from igwa_diary.models import CaseListItem, CaseListMeta, CaseListResponse
-from igwa_diary.storage import is_blob_url
 
 
 def _localized(value: Any) -> Any:
@@ -50,12 +48,7 @@ def _iso_date(value: Any) -> Optional[str]:
 
 def _case_list_item(case: dict, summaries: dict, conversation_id: Optional[str]) -> CaseListItem:
     case_id = str(case["_id"])
-    pdf_url = case.get("casePdfUrl")
-    try:
-        if not is_blob_url(pdf_url) or "@" in urlsplit(pdf_url).netloc:
-            pdf_url = None
-    except ValueError:
-        pdf_url = None
+    pdf_url = latest_case_pdf_url(case_id) if case.get("casePdfUrl") else None
     return CaseListItem(
         id=case_id,
         conversation_id=conversation_id,
@@ -77,6 +70,8 @@ def _case_list_item(case: dict, summaries: dict, conversation_id: Optional[str])
         casePreview=_text(case.get("casePreview")) or None,
         summary=summaries.get(case_id, _text(case.get("summary"))),
         casePdfUrl=pdf_url,
+        case_pdf_url=pdf_url,
+        case_pdf_status="current" if pdf_url else "outdated",
         deletedAt=_iso_date(case.get("deletedAt")),
         createdAt=_iso_date(case.get("createdAt")),
         updatedAt=_iso_date(case.get("updatedAt")),
