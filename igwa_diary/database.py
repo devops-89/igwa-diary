@@ -246,7 +246,7 @@ def parse_date_flexible(val: Any) -> Optional[datetime.datetime]:
     date_match = re.search(r'(\d{1,2})[/\.-](\d{1,2})[/\.-](\d{2,4})', val_str)
     if date_match:
         d, m, y = int(date_match.group(1)), int(date_match.group(2)), int(date_match.group(3))
-        if y < 100:
+        if y < 100 and len(date_match.group(3)) < 4:
             y += 2000
         try:
             return datetime.datetime(y, m, d)
@@ -826,12 +826,14 @@ def _changing_diary_content(diary_oid: ObjectId):
 # ==============================================================================
 
 def normalize_date_label(date_str: Optional[str]) -> str:
-    """Normalizes date strings into DD/MM/YY format matching official Bihar Police diaries."""
+    """Use the diary's short date format where the two-digit year is unambiguous."""
     if not date_str:
         return datetime.datetime.now().strftime("%d/%m/%y")
     dt = parse_date_flexible(date_str)
     if dt:
-        return dt.strftime("%d/%m/%y")
+        if 2000 <= dt.year <= 2099:
+            return dt.strftime("%d/%m/%y")
+        return f"{dt:%d/%m/}{dt.year:04d}"
     return str(date_str).strip()
 
 
@@ -839,7 +841,7 @@ def _next_date_label(date_label: str) -> str:
     dt = parse_date_flexible(date_label)
     if not dt:
         raise ValueError(f"Cannot determine the date after '{date_label}'.")
-    return (dt + datetime.timedelta(days=1)).strftime("%d/%m/%y")
+    return normalize_date_label((dt + datetime.timedelta(days=1)).date().isoformat())
 
 
 def _date_not_after_today(date_label: str) -> str:
@@ -906,13 +908,16 @@ def get_next_para_number_for_case(case_id: str, target_diary_id: Optional[str] =
 def get_or_create_diary_for_date(
     case_id: str,
     activity_date: Optional[str] = None,
-    user_id: Optional[str] = None
+    user_id: Optional[str] = None,
+    *,
+    include_opening_paragraph: bool = True,
 ) -> Tuple[Dict[str, Any], bool]:
     """
     Returns the open diary that receives work done on `activity_date` (one diary per date):
     - The diary of that date, if it is OPEN.
     - If that diary is LOCKED, the same rule is applied to the next date, and so on.
     - A date without a diary gets a new OPEN one with the next sequential diaryNo.
+    Progress callers can start the new diary with the submitted entry.
     Locked diaries are only read, never changed.
     Returns (diary_doc, created_new).
     """
@@ -994,7 +999,7 @@ def get_or_create_diary_for_date(
     diaries_coll.insert_one(diary_doc)
 
     # Add opening paragraph if this is a subsequent diary (diaryNo > 1) and there was a previous diary
-    if next_diary_no > 1 and existing_diaries:
+    if include_opening_paragraph and next_diary_no > 1 and existing_diaries:
         prev_d = existing_diaries[-1]
         prev_no = str(prev_d.get("diaryNo", next_diary_no - 1)).zfill(2)
         prev_date = prev_d.get("diaryDate") or ""
@@ -1040,6 +1045,7 @@ def add_progress_entry_to_mongodb(
     created_by: Optional[str] = None,
     diary_id: Optional[str] = None,
     title: Optional[str] = None,
+    progress_date: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Adds an investigation progress entry to the appropriate date-wise diary; if that
@@ -1055,6 +1061,9 @@ def add_progress_entry_to_mongodb(
     entries_coll = db["case_diary_entries"]
     now = datetime.datetime.utcnow()
 
+    if progress_date is not None:
+        activity_date = progress_date
+
     if diary_id:
         diary_doc = get_diary_from_mongodb(diary_id)
         if not diary_doc:
@@ -1067,9 +1076,13 @@ def add_progress_entry_to_mongodb(
             diary_doc.get("diaryDate")
             and normalize_date_label(wanted_date) != normalize_date_label(diary_doc.get("diaryDate"))
         ):
-            diary_doc, _ = get_or_create_diary_for_date(case_id, wanted_date, user_id=created_by)
+            diary_doc, _ = get_or_create_diary_for_date(
+                case_id, wanted_date, user_id=created_by, include_opening_paragraph=False,
+            )
     else:
-        diary_doc, _ = get_or_create_diary_for_date(case_id, activity_date, user_id=created_by)
+        diary_doc, _ = get_or_create_diary_for_date(
+            case_id, activity_date, user_id=created_by, include_opening_paragraph=False,
+        )
 
     target_diary_id = str(diary_doc["_id"])
     norm_date = normalize_date_label(activity_date or diary_doc.get("diaryDate"))
@@ -1154,6 +1167,8 @@ def add_progress_entry_to_mongodb(
         "updatedAt": now,
         "__v": 0
     }
+    if progress_date is not None:
+        entry_doc["progressDate"] = progress_date
     with _changing_diary_content(diary_doc["_id"]):
         if closure_entry:
             entries_coll.update_one(
@@ -1167,6 +1182,7 @@ def add_progress_entry_to_mongodb(
                 }
             )
         entries_coll.insert_one(entry_doc)
+        logger.debug("Progress entry %s persisted progressDate=%r", entry_oid, entry_doc.get("progressDate"))
         diaries_coll.update_one({"_id": diary_doc["_id"]}, {"$set": {"updatedAt": now}})
 
     return entry_doc
@@ -1577,7 +1593,9 @@ def case_pdf_fingerprint(models: List[CaseDiary], final_urls: List[Optional[str]
             parts.append(final_url)
             continue
         diary = model.model_dump()
-        for entry in diary["entries"]:
+        for entry, model_entry in zip(diary["entries"], model.entries):
+            if model_entry.progress_date:
+                entry["progress_date"] = model_entry.progress_date
             for evidence in entry["evidence_refs"] or []:
                 # The immutable evidence reference identifies the stored preview.
                 evidence.pop("preview", None)
@@ -1881,11 +1899,21 @@ def build_case_diary_model_from_db(
 
         created_iso = e.get("createdAt").isoformat() if isinstance(e.get("createdAt"), datetime.datetime) else None
         updated_iso = e.get("updatedAt").isoformat() if isinstance(e.get("updatedAt"), datetime.datetime) else None
+        progress_date = e.get("progressDate")
+        if not progress_date and is_progress_entry(e) and created_iso:
+            created_at = e["createdAt"]
+            if created_at.tzinfo is None:
+                created_at = created_at.replace(tzinfo=datetime.timezone.utc)
+            ist = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
+            progress_date = created_at.astimezone(ist).strftime("%d-%m-%Y")
+        if progress_date:
+            logger.debug("Progress entry %s PDF progress_date=%s", e.get("_id"), progress_date)
 
         mapped_entries.append(CaseDiaryEntry(
             para_number=e.get("paraNumber") or format_para_number(int(e.get("entryNumber", 1))),
             date=e.get("activityDate") or diary_date,
             time=e.get("activityTime") or None,
+            progress_date=progress_date,
             title=e.get("title") or None,
             action_location=e.get("actionLocation") or None,
             content=txt,

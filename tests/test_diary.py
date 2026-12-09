@@ -365,6 +365,9 @@ class TestDynamicCaseDiary(IsolatedDiaryTest):
             diary2_id = prog1.json()["diary_id"]
             entry_id = prog1.json()["entry_id"]
             self.assertNotEqual(diary1_id, diary2_id)
+            entries = list(self.db.case_diary_entries.find({"caseDiaryId": diary2_id}))
+            self.assertEqual([str(entry["_id"]) for entry in entries], [entry_id])
+            self.assertEqual(entries[0]["entryNumber"], 1)
             # Verify auto date/time captured
             self.assertIsNotNone(prog1.json()["activity_date"])
             self.assertIsNotNone(prog1.json()["activity_time"])
@@ -385,7 +388,7 @@ class TestDynamicCaseDiary(IsolatedDiaryTest):
             })
             self.assertEqual(upd.status_code, 200)
             prog_hist = client.get(f"/python/api/diary/{diary2_id}/progress").json()
-            self.assertEqual(len(prog_hist["progress"][1]["history"]), 2)
+            self.assertEqual(len(prog_hist["progress"][0]["history"]), 2)
 
             # TEST 8: Lock Diary 02 -> adds closure paragraph automatically, records signature, blocks further edits (403)
             lock_res = client.post(f"/python/api/diary/{diary2_id}/lock", json={
@@ -427,6 +430,157 @@ class TestDynamicCaseDiary(IsolatedDiaryTest):
             db["case_diaries"].delete_many({"caseId": case_id})
             db["case_diary_entries"].delete_many({"caseId": case_id})
             db["evidences"].delete_many({"caseId": case_id})
+
+    def _create_progress_date_case(self, client, fir_date):
+        response = client.post("/python/api/process-fir-payload", json={
+            "firNumber": "920/26", "policeStation": "Kasba", "district": "Purnea",
+            "fIRDate": fir_date, "complaintName": "Progress Date Test",
+        })
+        self.assertEqual(response.status_code, 200, response.text)
+        return response.json()["case_id"]
+
+    def test_custom_progress_date_in_storage_and_pdf_after_lock(self):
+        from io import BytesIO
+        from unittest.mock import patch
+        from bson import ObjectId
+        from pypdf import PdfReader
+
+        with self.client() as client, patch("igwa_diary.llm_client.generate_progress_title",
+                                            return_value="गवाह का बयान दर्ज"):
+            case_id = self._create_progress_date_case(client, "29/02/24")
+            progress_url = f"/python/api/case/{case_id}/progress"
+            conversation = self.db.conversations.find_one({"case_id": case_id})
+            request = {
+                "progress": "Recorded a witness statement.",
+                "progress_date": "29-02-2024",
+                "conversation_id": str(conversation["_id"]),
+            }
+            original = client.post(progress_url, json={**request, "progress": "Recorded initial progress."})
+            self.assertEqual(original.status_code, 200, original.text)
+            original_id = original.json()["diary_id"]
+            self.assertEqual(original.json()["progress_date"], "29-02-2024")
+            self.assertEqual(original.json()["diary_date"], "29/02/24")
+            self.assertEqual(client.post(f"/python/api/diary/{original_id}/lock", json={}).status_code, 200)
+            locked_query = {"caseDiaryId": original_id}
+            locked_entries = list(self.db.case_diary_entries.find(locked_query))
+            locked_diary = self.db.case_diaries.find_one({"_id": ObjectId(original_id)})
+
+            with self.assertLogs("igwa_diary", level="DEBUG") as trace:
+                response = client.post(progress_url, json=request)
+            self.assertEqual(response.status_code, 200, response.text)
+            result = response.json()
+            self.assertEqual(result["progress_date"], "29-02-2024")
+            self.assertEqual(result["conversation_id"], request["conversation_id"])
+            self.assertEqual(result["activity_date"], "29/02/24")
+            self.assertEqual(result["diary_date"], "01/03/24")
+            self.assertEqual(result["diary_number"], "02")
+            self.assertNotEqual(result["diary_id"], original_id)
+            self.assertEqual(list(self.db.case_diary_entries.find(locked_query)), locked_entries)
+            self.assertEqual(self.db.case_diaries.find_one({"_id": ObjectId(original_id)}), locked_diary)
+
+            entry = self.db.case_diary_entries.find_one({"_id": ObjectId(result["entry_id"])})
+            self.assertEqual(list(self.db.case_diary_entries.find({"caseDiaryId": result["diary_id"]})), [entry])
+            self.assertEqual(entry["entryNumber"], 1)
+            self.assertEqual(entry["entryText"]["hi"], request["progress"])
+            self.assertEqual(entry["paraNumber"], "(05)")
+            self.assertEqual(entry["activityDate"], "29/02/24")
+            self.assertEqual(entry["progressDate"], "29-02-2024")
+            self.assertEqual(entry["activityTime"], result["activity_time"])
+            self.assertEqual(entry["createdAt"], entry["updatedAt"])
+            self.assertEqual(entry["createdAt"].date(), datetime.datetime.fromisoformat(result["created_at"]).date())
+            self.assertNotEqual(entry["createdAt"].date(), datetime.date(2024, 2, 29))
+            logs = "\n".join(trace.output)
+            self.assertIn("received='29-02-2024' resolved=29-02-2024", logs)
+            self.assertIn(f"{entry['_id']} persisted progressDate='29-02-2024'", logs)
+            self.assertIn(f"{entry['_id']} PDF progress_date=29-02-2024", logs)
+            regenerated = client.get(f"/python/api/download-pdf/{result['diary_id']}")
+            self.assertEqual(regenerated.status_code, 200)
+            for data in (self.blobs[result["diary_pdf_url"]], regenerated.content):
+                pdf = PdfReader(BytesIO(data))
+                pdf_text = "\n".join(page.extract_text() for page in pdf.pages)
+                self.assertIn("29-02-2024", pdf_text.splitlines())
+                self.assertIn(request["progress"], pdf_text)
+                self.assertNotIn(entry["activityTime"], pdf_text)
+            self.assertEqual(result["title"], "गवाह का बयान दर्ज")
+
+            second_description = "Checked the original statement."
+            second = client.post(progress_url, json={
+                **request, "progress": second_description, "progress_date": "22-02-2024",
+            })
+            self.assertEqual(second.status_code, 200, second.text)
+            second_entry = self.db.case_diary_entries.find_one({"_id": ObjectId(second.json()["entry_id"])})
+            self.assertEqual(second_entry["progressDate"], "22-02-2024")
+            second_pdf = PdfReader(BytesIO(self.blobs[second.json()["diary_pdf_url"]]))
+            second_text = "\n".join(page.extract_text() for page in second_pdf.pages)
+            self.assertIn("22-02-2024", second_text.splitlines())
+            self.assertNotIn(second_entry["activityTime"], second_text)
+
+            cumulative = client.get(f"/python/api/case/{case_id}/complete-diary/pdf")
+            self.assertEqual(cumulative.status_code, 200)
+            pages = [page.extract_text().splitlines() for page in PdfReader(BytesIO(cumulative.content)).pages]
+            self.assertTrue(any("29-02-2024" in page and request["progress"] in page for page in pages))
+            self.assertTrue(any("22-02-2024" in page and second_description in page for page in pages))
+
+    def test_omitted_and_null_progress_dates_preserve_legacy_behavior(self):
+        from io import BytesIO
+        from bson import ObjectId
+        from pypdf import PdfReader
+
+        now = datetime.datetime.now(ZoneInfo("Asia/Kolkata"))
+        with self.client() as client:
+            case_id = self._create_progress_date_case(client, now.strftime("%d/%m/%y"))
+            url = f"/python/api/case/{case_id}/progress"
+            for para_number, fields in (("(03)", {}), ("(04)", {"progress_date": None})):
+                with self.subTest(fields=fields):
+                    response = client.post(url, json={"progress": "Recorded progress.", **fields})
+                    self.assertEqual(response.status_code, 200, response.text)
+                    result = response.json()
+                    self.assertEqual(result["progress_date"], now.strftime("%d-%m-%Y"))
+                    self.assertEqual(result["activity_date"], now.strftime("%d/%m/%y"))
+                    self.assertEqual(result["diary_number"], "01")
+                    self.assertEqual(result["para_number"], para_number)
+                    self.assertTrue(result["conversation_id"])
+                    self.assertTrue(result["pdf_download_url"])
+                    entry = self.db.case_diary_entries.find_one({"_id": ObjectId(result["entry_id"])})
+                    self.assertEqual(entry["progressDate"], result["progress_date"])
+                    pdf = PdfReader(BytesIO(self.blobs[result["diary_pdf_url"]]))
+                    pdf_text = "\n".join(page.extract_text() for page in pdf.pages)
+                    self.assertIn(result["progress_date"], pdf_text.splitlines())
+                    self.assertNotIn(entry["activityTime"], pdf_text)
+
+            legacy = client.post(f"/python/api/diary/{result['diary_id']}/progress",
+                                 json={"progress": "Recorded progress."})
+            self.assertEqual(legacy.status_code, 200, legacy.text)
+            self.assertEqual(legacy.json()["para_number"], "(05)")
+            self.assertEqual(legacy.json()["activity_date"], now.strftime("%d/%m/%y"))
+
+            # Simulate an older entry created when UTC and IST fall on different dates.
+            query = {"_id": ObjectId(legacy.json()["entry_id"])}
+            self.db.case_diary_entries.update_one(query, {
+                "$unset": {"progressDate": ""},
+                "$set": {"createdAt": datetime.datetime(2024, 2, 28, 20, 0), "activityTime": "01:30:14"},
+            })
+            original_entry = self.db.case_diary_entries.find_one(query)
+            regenerated = client.get(f"/python/api/case/{case_id}/complete-diary/pdf")
+            self.assertEqual(regenerated.status_code, 200, regenerated.text if not regenerated.is_success else "")
+            pdf = PdfReader(BytesIO(regenerated.content))
+            pdf_text = "\n".join(page.extract_text() for page in pdf.pages)
+            self.assertIn("29-02-2024", pdf_text.splitlines())
+            self.assertNotIn("01:30:14", pdf_text)
+            self.assertEqual(self.db.case_diary_entries.find_one(query), original_entry)
+
+    def test_invalid_progress_dates_return_422(self):
+        with self.client() as client:
+            case_id = self._create_progress_date_case(client, "01/12/26")
+            url = f"/python/api/case/{case_id}/progress"
+            for invalid in ("31-04-2026", "29-02-2025", "01-12-0000", "1-12-2026",
+                            "01-2-2026", "2026-12-01", "01/12/2026", "01-12-26",
+                            " 01-12-2026", "01-12-2026\n", "", 1122026):
+                with self.subTest(progress_date=invalid):
+                    response = client.post(url, json={"progress": "Recorded progress.", "progress_date": invalid})
+                    self.assertEqual(response.status_code, 422, response.text)
+                    self.assertEqual(response.json()["detail"][0]["loc"], ["body", "progress_date"])
+            self.assertEqual(self.db.case_diary_entries.count_documents({"caseId": case_id}), 2)
 
     def test_progress_api_new_schema(self):
         """Test new progress API: progress-only schema, auto date/time, Gemini title, fallback."""

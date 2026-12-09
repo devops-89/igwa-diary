@@ -283,9 +283,10 @@ class ApplicationProtectionTests(IsolatedDiaryTest):
             # Work after the lock goes to Diary 02 and does not carry the application there.
             later = self.progress(client, case_id, "लॉक के बाद का अनुसंधान।")
             self.assertNotEqual(later["diary_id"], diary_id)
-            # Diary 02 opens with its own paragraph (07); the progress follows as (08).
-            self.assertEqual(later["para_number"], "(08)")
-            self.assertEqual([e["paraNumber"] for e in self.entries(later["diary_id"])], ["(07)", "(08)"])
+            self.assertEqual(later["para_number"], "(07)")
+            later_entries = self.entries(later["diary_id"])
+            self.assertEqual([e["paraNumber"] for e in later_entries], ["(07)"])
+            self.assertEqual(later_entries[0]["entryText"]["hi"], "लॉक के बाद का अनुसंधान।")
             cumulative = pdf_text(client.get(f"{ROOT}/case/{case_id}/complete-diary/pdf").content)
             self.assertEqual(cumulative.count(MARKER), 1)
             diary2 = pdf_text(client.get(f"{ROOT}/download-pdf/{later['diary_id']}").content)

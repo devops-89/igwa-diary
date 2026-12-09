@@ -14,7 +14,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.security import APIKeyCookie, HTTPBearer
-from pydantic import BaseModel, ConfigDict, Field, WithJsonSchema
+from pydantic import BaseModel, ConfigDict, Field, WithJsonSchema, field_validator
 from typing import Annotated, List, Optional, Any
 import os
 import re
@@ -918,27 +918,59 @@ class ConversationProgressRequest(AddProgressRequest):
     conversation_id: ConversationId = Field(None, description=CONVERSATION_HELP)
 
 
+class CaseProgressRequest(ConversationProgressRequest):
+    progress_date: Optional[str] = Field(
+        None, pattern=r"^[0-9]{2}-[0-9]{2}-[0-9]{4}$",
+        description="Progress date (DD-MM-YYYY). Defaults to today's date in Asia/Kolkata.",
+    )
+
+    @field_validator("progress_date")
+    @classmethod
+    def validate_progress_date(cls, value: Optional[str]) -> Optional[str]:
+        if value is not None:
+            datetime.datetime.strptime(value, "%d-%m-%Y")
+        return value
+
+
 @router.post(
     "/case/{case_id}/progress",
     summary="Add Investigation Progress (Auto-resolves Date-wise Diary)",
-    responses=_PROGRESS_RESPONSES,
+    responses={
+        **_PROGRESS_RESPONSES,
+        200: {
+            **_PROGRESS_RESPONSES[200],
+            "content": {"application/json": {"example": {
+                **_PROGRESS_RESPONSES[200]["content"]["application/json"]["example"],
+                "progress_date": "29-11-2026",
+            }}},
+        },
+    },
 )
-def add_case_progress(case_id: str, req: ConversationProgressRequest, authenticated_user: AuthenticatedUser):
+def add_case_progress(case_id: str, req: CaseProgressRequest, authenticated_user: AuthenticatedUser):
     """
     Adds an investigation progress entry for `case_id`.
 
     - `progress` is the only required field.
-    - If today's diary is locked, the entry goes to the next date's open diary, created if needed
-      with the next diary number. Locked diaries are never changed. The entry keeps today's date.
+    - `progress_date` selects the date in DD-MM-YYYY and defaults to today in Asia/Kolkata.
+    - If the selected diary is locked, the entry goes to the next available diary, created if
+      needed with the next diary number. The entry keeps the selected date.
     - `pdf_download_url` / `download_url`: Blob URL of the cumulative case PDF (all diaries).
     - `diary_pdf_url`: Blob URL of the diary that received the entry.
     - The daily closure statement is not added here; it is added when the diary is locked.
-    - `activity_date` and `activity_time` are automatically captured from the server
-      clock in the Asia/Kolkata timezone.
+    - `activity_time` comes from the server clock in Asia/Kolkata.
     - A short Hindi title is auto-generated via Gemini and stored once in MongoDB.
     - Automatically selects or creates a date-wise diary and assigns the next
       sequential paragraph number.
     """
+    return _add_progress(
+        case_id, req, authenticated_user,
+        requested_progress_date=getattr(req, "progress_date", None),
+        include_progress_date=True,
+    )
+
+
+def _add_progress(case_id: str, req: AddProgressRequest, authenticated_user: str, *,
+                  requested_progress_date: Optional[str] = None, include_progress_date: bool = False):
     # Validate progress is non-empty / non-whitespace
     if not req.progress or not req.progress.strip():
         raise HTTPException(status_code=422, detail="progress cannot be empty or whitespace.")
@@ -955,7 +987,10 @@ def add_case_progress(case_id: str, req: ConversationProgressRequest, authentica
         import datetime as _dt
         ist = _dt.timezone(datetime.timedelta(hours=5, minutes=30))
     now_ist = datetime.datetime.now(ist)
-    auto_date = now_ist.strftime("%d/%m/%y")       # DD/MM/YY
+    progress_date = requested_progress_date
+    if progress_date is None:
+        progress_date = now_ist.strftime("%d-%m-%Y")
+    logger.debug("Progress date received=%r resolved=%s", requested_progress_date, progress_date)
     auto_time = now_ist.strftime("%H:%M:%S")        # HH:MM:SS
 
     # --- Generate short Hindi title via Gemini (never fails the request) ---
@@ -966,13 +1001,13 @@ def add_case_progress(case_id: str, req: ConversationProgressRequest, authentica
         entry_doc = add_progress_entry_to_mongodb(
             case_id=case_id,
             progress=req.progress.strip(),
-            activity_date=auto_date,
             activity_time=auto_time,
             action_location=title,          # title goes into left-column action_location
             evidence_ids=[],
             created_by=authenticated_user,
             diary_id=None,
             title=title,
+            progress_date=progress_date,
         )
         pdf = _publish_after_change(case_id, entry_doc["caseDiaryId"])
         target = get_diary_from_mongodb(entry_doc["caseDiaryId"]) or {}
@@ -995,6 +1030,8 @@ def add_case_progress(case_id: str, req: ConversationProgressRequest, authentica
             "created_at": entry_doc["createdAt"].isoformat(),
             **pdf,
         }
+        if include_progress_date:
+            response["progress_date"] = entry_doc["progressDate"]
         case_ref = {"case_id": history_case_id}
         entry_ref = {**case_ref, "diary_id": response["diary_id"], "entry_id": response["entry_id"]}
         return record_result(history, response, f"progress/{response['entry_id']}", history_case_id, [
@@ -1022,8 +1059,7 @@ def add_diary_progress(diary_id: str, req: ConversationProgressRequest, authenti
     is locked, the next date's), which may differ from `diary_id`; see `diary_id` in the response.
     """
     diary_doc = _require_diary(diary_id, authenticated_user)
-    req_copy = req.model_copy(update={"diary_id": diary_id})
-    return add_case_progress(str(diary_doc["caseId"]), req_copy, authenticated_user)
+    return _add_progress(str(diary_doc["caseId"]), req, authenticated_user)
 
 
 @router.get(

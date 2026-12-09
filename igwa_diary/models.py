@@ -142,6 +142,7 @@ class CaseDiaryEntry(BaseModel):
     para_number: str = Field(..., description="पैरा संख्या जैसे (01), (02)")
     date: Optional[str] = Field(None, description="तिथि (बाएं कॉलम हेतु)")
     time: Optional[str] = Field(None, description="समय (बाएं कॉलम हेतु)")
+    progress_date: Optional[str] = Field(None, exclude=True, repr=False)
     title: Optional[str] = Field(None, description="Gemini-generated short Hindi title (left column); for progress entries")
     action_location: Optional[str] = Field(None, description="कार्रवाई/स्थान हेडिंग (बाएं कॉलम e.g. प्राथमिकी, घटनास्थल, जप्ती)")
     content: str = Field(..., description="अन्वेषण का अभिलेख (दाएं कॉलम का मुख्य पाठ)")

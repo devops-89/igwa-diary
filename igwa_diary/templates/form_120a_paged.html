@@ -131,6 +131,10 @@ body {
             <div class="left-item tight">{{ uploaded.uploadDate or entry.date or '' }}</div>
             <div class="left-item tight">{{ uploaded.uploadTime or entry.time or '' }}</div>
             {% else %}
+            {% if entry.progress_date %}
+            {% if loop.first %}<div class="left-item date-label">दिनांक</div>{% endif %}
+            <div class="left-item date-value">{{ entry.progress_date }}</div>
+            {% else %}
             {% if loop.first and entry.date %}
             <div class="left-item date-label">दिनांक</div>
             <div class="left-item date-value">{{ entry.date }}</div>
@@ -139,6 +143,7 @@ body {
             {% endif %}
             {% if entry.time %}
             <div class="left-item">{{ entry.time }}</div>
+            {% endif %}
             {% endif %}
             {% if entry.title or entry.action_location %}
             <div class="left-item action-tag">{{ entry.title or entry.action_location }}</div>
