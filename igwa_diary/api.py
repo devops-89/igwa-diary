@@ -29,6 +29,7 @@ import datetime
 import zoneinfo
 from typing import Dict, Tuple
 from uuid import uuid4
+from contextlib import asynccontextmanager
 from bson import ObjectId
 from bson.errors import BSONError
 from pymongo.errors import PyMongoError
@@ -62,6 +63,7 @@ from igwa_diary.publisher import (
 from igwa_diary.llm_client import generate_progress_title, paraphrase_text, ParaphraseError
 from igwa_diary.database import (
     get_db,
+    validate_mongo_configuration,
     case_access_filter,
     is_db_connected,
     build_case_document,
@@ -122,6 +124,12 @@ class FIRPayload(BaseModel):
 # App Setup
 # ==============================================================================
 
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    validate_mongo_configuration()
+    yield
+
+
 app = FastAPI(
     title="IGWA Police Case Diary API",
     description=(
@@ -130,7 +138,8 @@ app = FastAPI(
         "`pdf_download_url` back. The API stores the case in MongoDB **and** generates "
         "the Form 120A Case Diary PDF **in parallel**."
     ),
-    version="3.0.0"
+    version="3.0.0",
+    lifespan=lifespan,
 )
 
 app.state.diary_origins = trusted_origins()

@@ -251,12 +251,16 @@ class PublicationTests(IsolatedDiaryTest):
                 "firstName": {"hi": "सुनील", "org": "Original", "en": "English"},
                 "lastName": {"hi": " ", "org": "कुमार", "en": "Kumar"},
             })
+            self.db.user_profiles.insert_one({
+                "userId": ObjectId(USER_A), "rank": {"hi": "निरीक्षक", "en": "Inspector"},
+            })
             self.db.case_diaries.update_one({"_id": ObjectId(diary_id)}, {"$set": {"diaryDate": "01/01/20"}})
             locked = client.post(f"{ROOT}/diary/{diary_id}/lock", json={"signature_data": "test-signature"})
             self.assertEqual(locked.status_code, 200, locked.text)
             body = locked.json()
             self.assertEqual(body["locking_signature"]["officerId"], USER_A)
             self.assertEqual(body["locking_signature"]["officerName"], "सुनील कुमार")
+            self.assertEqual(body["locking_signature"]["officerRank"], "निरीक्षक")
             self.assertEqual(body["locking_signature"]["signatureData"], "test-signature")
             self.assertEqual(body["pdf_status"], "current")
             locked_at = datetime.fromisoformat(body["locked_at"]).replace(tzinfo=timezone.utc)
@@ -265,7 +269,7 @@ class PublicationTests(IsolatedDiaryTest):
             self.assertEqual(pdf.status_code, 200)
             with pymupdf.open(stream=pdf.content, filetype="pdf") as document:
                 text = "\n".join(" ".join(line.split()) for line in document[-1].get_text().splitlines())
-            self.assertIn(f"समर्पित\nसुनील कुमार\n{date}\nपु० अ० नि०\nकसबा", text)
+            self.assertIn(f"समर्पित\nसुनील कुमार\n{date}\nनिरीक्षक\nकसबा", text)
             schema = client.get("/openapi.json").json()
             self.assertEqual(set(schema["components"]["schemas"]["ConversationLockRequest"]["properties"]),
                              {"signature_data", "conversation_id"})

@@ -198,9 +198,10 @@ body {
                     {% endif %}
                     {% endif %}
                     {% if diary.is_locked %}
+                    {% set officer_rank = diary.locking_signature.officerRank if diary.locking_signature is mapping else none %}
                     <div>{{ diary.investigating_officer_name }}</div>
                     <div>{{ diary.submission_date or diary.diary_date or diary.fir_date }}</div>
-                    <div>पु० अ० नि०</div>
+                    <div>{{ officer_rank if officer_rank and officer_rank != 'पु०अ०नि०' else 'पु० अ० नि०' }}</div>
                     <div>{{ diary.police_station }}</div>
                     {% else %}
                     {% if diary.investigating_officer_name and diary.investigating_officer_name != '[अनुसंधानकर्ता]' %}

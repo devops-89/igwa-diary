@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 
 from diary_test_support import IsolatedDiaryTest, ORIGIN, SECRET, USER_A, USER_B, token
 from igwa_diary import api
-from igwa_diary.database import DEFAULT_USER_ID
+from igwa_diary.database import MongoConfigurationError
 
 
 ROOT = "/python/api"
@@ -343,11 +343,22 @@ class TestCaseDiaryAuth(IsolatedDiaryTest):
             self.delete.assert_called()
 
     def test_unknown_legacy_case_and_orphan_disk_pdf(self):
-        case = self.db.cases.insert_one({"assignedToId": DEFAULT_USER_ID}).inserted_id
+        case = self.db.cases.insert_one({"assignedToId": USER_B, "assignedById": USER_B}).inserted_id
         assigned = self.db.cases.insert_one({"assignedToId": ObjectId(USER_A)}).inserted_id
         orphan = str(ObjectId())
         Path(api._pdf_cache_path(orphan)).write_bytes(b"%PDF private")
-        with self.client(DEFAULT_USER_ID) as default, self.client(USER_A) as a:
-            self.assertEqual(default.get(f"{ROOT}/case/{case}/diaries").status_code, 404)
+        with self.client(USER_B) as b, self.client(USER_A) as a:
+            self.assertEqual(b.get(f"{ROOT}/case/{case}/diaries").status_code, 404)
             self.assertEqual(a.get(f"{ROOT}/case/{assigned}/diaries").status_code, 200)
             self.assertEqual(a.get(f"{ROOT}/download-pdf/{orphan}").status_code, 404)
+
+    def test_startup_requires_mongodb_configuration(self):
+        for name in ("MONGODB_URI", "MONGODB_DB_NAME"):
+            for value in (None, "   "):
+                with self.subTest(setting=name, value=value), patch.dict(os.environ):
+                    if value is None:
+                        os.environ.pop(name)
+                    else:
+                        os.environ[name] = value
+                    with self.assertRaisesRegex(MongoConfigurationError, name), TestClient(api.app):
+                        self.fail("The app started with missing MongoDB configuration.")

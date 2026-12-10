@@ -60,7 +60,7 @@ flowchart LR
     Node <--> Mongo
 ```
 
-The Node.js backend and this service share one MongoDB database (`Igwa`). This service never issues tokens; it only **verifies** the access token that the Node.js backend issued.
+The Node.js backend and this service share the MongoDB database configured in `MONGODB_DB_NAME`. This service never issues tokens; it only **verifies** the access token that the Node.js backend issued.
 
 ---
 
@@ -285,8 +285,8 @@ Settings are read from the process environment. `python-dotenv` loads a `.env` f
 
 | Variable | Required | Default | Purpose |
 |---|---|---|---|
-| `MONGODB_URI` | **Yes** | *a built-in development URI (see section 20)* | MongoDB connection string. Always set it explicitly. |
-| `MONGODB_DB_NAME` | No | `Igwa` | Database name |
+| `MONGODB_URI` | **Yes** | None | MongoDB connection string |
+| `MONGODB_DB_NAME` | **Yes** | None | Database name |
 | `BLOB_READ_WRITE_TOKEN` | **Yes** (for PDFs and evidence) | none | Vercel Blob token. `VERCEL_BLOB_TOKEN` is accepted as an alias. Without it no PDF is published and no evidence is accepted. |
 | `BASE_URL` | **Yes** (evidence upload) | derived from `NGROK_DOMAIN` | Public base URL of this API, `https://...` (or `http://localhost`). Used for evidence links. Uploads fail with 503 if it is missing or insecure. |
 | `HOST` | No | `0.0.0.0` | Bind address for `run_server.py` |
@@ -808,7 +808,7 @@ If Gemini fails or returns no usable text, the response is HTTP `200` with the o
 
 ## 10. MongoDB Collections and Relationships
 
-Database `Igwa` (override with `MONGODB_DB_NAME`). There is no schema validation: shapes are kept by this code and by the NestJS backend. See [`DATABASE_ANALYSIS.md`](DATABASE_ANALYSIS.md) for a review of the live data.
+The database is selected by `MONGODB_DB_NAME`. There is no schema validation: shapes are kept by this code and by the NestJS backend. See [`DATABASE_ANALYSIS.md`](DATABASE_ANALYSIS.md) for a historical review of the live data.
 
 ### 10.1 Collections used by this service
 
@@ -1212,7 +1212,7 @@ Control with `systemctl enable --now igwa`, `systemctl restart igwa`, `journalct
 - [ ] **One worker process** (see section 21). Do not use `--workers N` with the current locking.
 - [ ] HTTPS terminated by a reverse proxy; `BASE_URL` set to that public HTTPS address.
 - [ ] `DIARY_JWT_*` match the Node.js backend; `DIARY_ALLOWED_ORIGINS` lists the real front-end origins.
-- [ ] `MONGODB_URI` set explicitly to a replica set, with a least-privilege user and IP allow-list.
+- [ ] `MONGODB_URI` set to a replica set with a least-privilege user and IP allow-list, and `MONGODB_DB_NAME` set to the shared database name.
 - [ ] `BLOB_READ_WRITE_TOKEN` from a Vercel store used for this service.
 - [ ] Persistent, backed-up `output/` volume; enough disk for evidence.
 - [ ] Health check on `GET /python/health`.
@@ -1258,8 +1258,8 @@ python -m unittest tests.test_auth.TestCaseDiaryAuth.test_node_csrf_validation
 
 **Handle with care — action needed before production**
 
-- **Credentials in the repository.** `.env.example` and the `DEFAULT_MONGO_URI` constant in `igwa_diary/database.py` contain what look like a real MongoDB connection string with a password, and `.env.example` also contains a Vercel Blob token pattern. These values are intentionally not repeated in this document. **Rotate them**, replace the examples with placeholders, and remove the hard-coded default so a missing `MONGODB_URI` fails instead of connecting to a shared database. Git history keeps old values, so rotation matters more than deletion.
-- `DEFAULT_USER_ID` in `database.py` is a fallback user id for legacy code paths; API requests always use the token's user.
+- **Previously committed credentials.** The current source uses environment settings. Rotate any credentials exposed in earlier Git revisions.
+- Authenticated API writes use the verified token's user. Legacy cases with no explicit owner and a self-assignment require a verified ownership record before they can be accessed.
 
 **Implemented controls**
 

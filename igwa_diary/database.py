@@ -30,10 +30,6 @@ from igwa_diary.evidence import EvidenceCategory, EVIDENCE_STATEMENTS, EVIDENCE_
 
 logger = logging.getLogger("igwa_diary.database")
 
-# Load environment variables
-DEFAULT_MONGO_URI = "mongodb+srv://hello_guju:Hello_123@cluster0.fxwizqn.mongodb.net/Igwa"
-DEFAULT_DB_NAME = "Igwa"
-DEFAULT_USER_ID = "6aec365be5ba87fba1199c6b"  # Default Investigating Officer ID in DB
 LOCK_DEFAULT_OFFICER_NAME = "अनुसंधानकर्ता"
 LOCK_DEFAULT_OFFICER_RANK = "पु०अ०नि०"
 
@@ -156,12 +152,28 @@ def normalize_case_type(val: Any) -> str:
 # MongoDB Connection
 # ==============================================================================
 
+class MongoConfigurationError(RuntimeError):
+    """MongoDB settings are missing or unusable."""
+
+
+def _required_mongo_setting(name: str) -> str:
+    value = os.environ.get(name, "").strip()
+    if not value:
+        raise MongoConfigurationError(f"Missing required MongoDB setting {name}. Set it in .env.")
+    return value
+
+
 def get_mongo_uri() -> str:
-    return os.environ.get("MONGODB_URI", DEFAULT_MONGO_URI).strip()
+    return _required_mongo_setting("MONGODB_URI")
 
 
 def get_db_name() -> str:
-    return os.environ.get("MONGODB_DB_NAME", DEFAULT_DB_NAME).strip()
+    return _required_mongo_setting("MONGODB_DB_NAME")
+
+
+def validate_mongo_configuration() -> None:
+    get_mongo_uri()
+    get_db_name()
 
 
 def get_mongo_client() -> MongoClient:
@@ -179,16 +191,15 @@ def get_mongo_client() -> MongoClient:
                 minPoolSize=5
             )
             logger.info("MongoDB client initialized.")
-        except Exception as e:
-            logger.error(f"Failed to initialize MongoDB client: {e}")
-            raise
+        except Exception:
+            raise MongoConfigurationError("Could not initialize MongoDB. Check MONGODB_URI.") from None
     return _client
 
 
 def get_db():
     """Returns MongoDB database instance."""
-    client = get_mongo_client()
-    return client[get_db_name()]
+    name = get_db_name()
+    return get_mongo_client()[name]
 
 
 def is_db_connected() -> bool:
@@ -270,8 +281,14 @@ def clean_keys(d: Dict[str, Any]) -> Dict[str, Any]:
 # Document Builders & Persistence (NestJS Schema Conforming)
 # ==============================================================================
 
+def _require_actor_id(user_id: Optional[str]) -> str:
+    if not isinstance(user_id, str) or not ObjectId.is_valid(user_id):
+        raise ValueError("A valid authenticated user ID is required.")
+    return user_id
+
+
 def build_case_document(meta: FIRMetadata, raw_payload: Optional[Dict[str, Any]] = None, *,
-                        user_id: Optional[str] = None) -> Dict[str, Any]:
+                        user_id: str) -> Dict[str, Any]:
     """
     Constructs a MongoDB 'cases' collection document matching the NestJS Case entity exactly.
     Handles the 13 specified fields:
@@ -362,12 +379,8 @@ def build_case_document(meta: FIRMetadata, raw_payload: Optional[Dict[str, Any]]
     case_preview = to_multilingual(preview_text)
 
     # 13. User Assignments (NestJS Schema references)
-    assigned_to_id = user_id or raw.get("assignedtoid") or raw.get("assigned_to_id") or raw.get("userid") or raw.get("user_id") or DEFAULT_USER_ID
-    try:
-        assigned_to_oid = ObjectId(assigned_to_id)
-    except Exception:
-        assigned_to_oid = ObjectId(DEFAULT_USER_ID)
-        assigned_to_id = DEFAULT_USER_ID
+    assigned_to_id = _require_actor_id(user_id)
+    assigned_to_oid = ObjectId(assigned_to_id)
 
     doc: Dict[str, Any] = {
         "status": raw.get("status") or CASE_STATUS.ASSIGNED,
@@ -388,15 +401,13 @@ def build_case_document(meta: FIRMetadata, raw_payload: Optional[Dict[str, Any]]
         "assignedAt": now,
         "assignedById": assigned_to_id,
         "assignedBy": assigned_to_oid,
+        "createdById": user_id,
         "casePreview": case_preview,
         "deletedAt": None,
         "createdAt": now,
         "updatedAt": now,
         "__v": 0
     }
-
-    if user_id is not None:
-        doc["createdById"] = user_id
 
     # Store full metadata backup for lossless fidelity
     doc["rawFirMetadata"] = meta.model_dump(exclude_none=True)
@@ -413,10 +424,13 @@ def _place_names(value: Any) -> set:
 
 def case_access_filter(user_id: str) -> Dict[str, Any]:
     """Use explicit ownership, or a known assignment on legacy cases."""
-    identities = [user_id, ObjectId(user_id)]
-    access = [{"createdById": {"$in": identities}}]
-    if user_id != DEFAULT_USER_ID:
-        access.append({"createdById": None, "assignedToId": {"$in": identities}})
+    identities = [user_id, ObjectId(_require_actor_id(user_id))]
+    # Legacy fallback writes assigned cases to and by the same account.
+    # A self-assignment without an explicit owner does not establish ownership.
+    access = [
+        {"createdById": {"$in": identities}},
+        {"createdById": None, "assignedToId": {"$in": identities}, "assignedById": {"$nin": identities}},
+    ]
     return {"deletedAt": None, "$or": access}
 
 
@@ -456,6 +470,7 @@ def create_case_diary_once(
     nothing is written. Returns (case_id, existing_latest_diary_or_None, diary_saved).
     Database errors while saving are logged and reported through the return value.
     """
+    user_id = _require_actor_id(user_id)
     with _fir_creation_lock:
         try:
             case = find_case_for_fir(case_data, user_id, session=session)
@@ -500,13 +515,14 @@ def save_case_to_mongodb(
     Saves or updates case metadata in the 'cases' collection.
     Returns (case_id_str, saved_document).
     """
+    user_id = _require_actor_id(user_id)
     db = get_db()
     cases_coll = db["cases"]
     now = datetime.datetime.utcnow()
 
-    access = case_access_filter(user_id) if user_id is not None else {}
+    access = case_access_filter(user_id)
     ownership_fields = {"createdById", "assignedToId", "assignedTo", "assignedById",
-                        "assignedBy", "assignedAt"} if user_id is not None else set()
+                        "assignedBy", "assignedAt"}
     immutable_fields = {"_id", "createdAt"} | ownership_fields
 
     # If case_id is provided, try to update existing case
@@ -580,12 +596,8 @@ def save_case_diary_to_mongodb(
         diary_oid = ObjectId()
 
     diary_id_str = str(diary_oid)
-    creator_id = user_id or DEFAULT_USER_ID
-    try:
-        creator_oid = ObjectId(creator_id)
-    except Exception:
-        creator_oid = ObjectId(DEFAULT_USER_ID)
-        creator_id = DEFAULT_USER_ID
+    creator_id = _require_actor_id(user_id)
+    creator_oid = ObjectId(creator_id)
 
     try:
         case_oid = ObjectId(case_id)
@@ -921,6 +933,7 @@ def get_or_create_diary_for_date(
     Locked diaries are only read, never changed.
     Returns (diary_doc, created_new).
     """
+    creator_id = _require_actor_id(user_id)
     db = get_db()
     diaries_coll = db["case_diaries"]
     entries_coll = db["case_diary_entries"]
@@ -945,12 +958,7 @@ def get_or_create_diary_for_date(
     next_diary_no = max([int(d.get("diaryNo", 0)) for d in existing_diaries], default=0) + 1
     diary_oid = ObjectId()
     diary_id_str = str(diary_oid)
-    creator_id = user_id or DEFAULT_USER_ID
-    try:
-        creator_oid = ObjectId(creator_id)
-    except Exception:
-        creator_oid = ObjectId(DEFAULT_USER_ID)
-        creator_id = DEFAULT_USER_ID
+    creator_oid = ObjectId(creator_id)
 
     try:
         case_oid = ObjectId(case_id)
@@ -1056,6 +1064,7 @@ def add_progress_entry_to_mongodb(
     Enforces sequential paragraph numbering and full timestamping.
     `title` is the Gemini-generated short Hindi activity title (stored once, reused for PDF).
     """
+    creator_id = _require_actor_id(created_by)
     db = get_db()
     diaries_coll = db["case_diaries"]
     entries_coll = db["case_diary_entries"]
@@ -1087,7 +1096,6 @@ def add_progress_entry_to_mongodb(
     target_diary_id = str(diary_doc["_id"])
     norm_date = normalize_date_label(activity_date or diary_doc.get("diaryDate"))
     act_time = activity_time or None
-    creator_id = created_by or DEFAULT_USER_ID
 
     existing_entries = get_entries_for_diary_from_mongodb(target_diary_id)
 
@@ -1240,7 +1248,7 @@ def update_progress_entry_in_mongodb(
         raise PermissionError("Cannot modify progress entry: parent Case Diary is LOCKED.")
 
     now = datetime.datetime.utcnow()
-    updater = updated_by or DEFAULT_USER_ID
+    updater = _require_actor_id(updated_by)
     old_text = entry.get("entryText", {}).get("hi") if isinstance(entry.get("entryText"), dict) else str(entry.get("entryText", ""))
 
     update_fields: Dict[str, Any] = {
@@ -1298,6 +1306,11 @@ def update_progress_entry_in_mongodb(
     return entries_coll.find_one({"_id": oid})
 
 
+def _officer_text(value: Any) -> str:
+    variants = (value.get(lang) for lang in ("hi", "org", "en")) if isinstance(value, dict) else (value,)
+    return next((part.strip() for part in variants if isinstance(part, str) and part.strip()), "")
+
+
 @_serialized_per_case(_case_id_of_diary)
 def lock_diary_in_mongodb(
     diary_id: str,
@@ -1319,23 +1332,22 @@ def lock_diary_in_mongodb(
     if diary_doc.get("isLocked", False):
         raise ValueError("Case diary is already LOCKED.")
 
-    locker_id = locked_by
+    locker_id = _require_actor_id(locked_by)
+    identities = [ObjectId(locker_id), locker_id]
     officer = db["users"].find_one(
-        {"_id": {"$in": [ObjectId(locker_id), locker_id]}}, {"firstName": 1, "lastName": 1},
+        {"_id": {"$in": identities}}, {"firstName": 1, "lastName": 1},
     ) or {}
-    name_parts = []
-    for field in ("firstName", "lastName"):
-        value = officer.get(field)
-        variants = (value.get(lang) for lang in ("hi", "org", "en")) if isinstance(value, dict) else (value,)
-        name = next((part.strip() for part in variants if isinstance(part, str) and part.strip()), "")
-        if name:
-            name_parts.append(name)
+    profile = db["user_profiles"].find_one(
+        {"userId": {"$in": identities}, "deletedAt": None}, {"rank": 1, "designation": 1},
+    ) or {}
+    name = " ".join(filter(None, (_officer_text(officer.get(field)) for field in ("firstName", "lastName"))))
+    rank = _officer_text(profile.get("rank")) or _officer_text(profile.get("designation"))
     now = datetime.datetime.utcnow()
 
     sig_obj = {
         "officerId": locker_id,
-        "officerName": " ".join(name_parts) or LOCK_DEFAULT_OFFICER_NAME,
-        "officerRank": LOCK_DEFAULT_OFFICER_RANK,
+        "officerName": name or LOCK_DEFAULT_OFFICER_NAME,
+        "officerRank": rank or LOCK_DEFAULT_OFFICER_RANK,
         "signatureData": signature_data or "",
         "signedAt": now,
         "remarks": "",

@@ -59,6 +59,10 @@ class IsolatedDiaryTest(unittest.TestCase):
         self.evidence_delegations = {}
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.dict(os.environ, JWT_ENV))
+        self.enterContext(patch.dict(os.environ, {
+            "MONGODB_URI": "mongodb://localhost:27017",
+            "MONGODB_DB_NAME": self.db.name,
+        }))
         self.enterContext(patch.dict(os.environ, {"BASE_URL": ORIGIN}))
         self.enterContext(patch.dict(os.environ, {"BLOB_READ_WRITE_TOKEN": BLOB_TOKEN,
                                                   "EVIDENCE_BLOB_READ_WRITE_TOKEN": ""}))
@@ -70,7 +74,6 @@ class IsolatedDiaryTest(unittest.TestCase):
             with_transaction=lambda callback, **kwargs: callback(None),
         )
         self.enterContext(patch.object(database, "get_mongo_client", return_value=self.db.client))
-        self.enterContext(patch.object(database, "get_db_name", return_value=self.db.name))
         self.enterContext(patch.object(api, "OUTPUT_DIR", str(folder)))
         self.enterContext(patch.object(api, "EVIDENCE_DIR", str(folder / "evidence")))
         self.enterContext(patch.object(api, "GENERATED_PDFS", {}))
