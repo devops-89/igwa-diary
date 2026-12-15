@@ -4,9 +4,23 @@ Generates authentic Form 120A (अनुसूची 47, प्रपत्र 1
 under BNSS Section 192 (formerly CrPC Section 172) based purely on input metadata.
 """
 
+import re
 from typing import List, Optional, Dict
 from igwa_diary.models import FIRMetadata, CaseDiary, CaseDiaryEntry, DIARY_CLOSING_STATEMENT
 from igwa_diary.bns_mapper import get_investigation_checklist
+
+_ISO_DATE_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
+
+
+def _format_police_date(value: Optional[str]) -> Optional[str]:
+    """Converts ISO YYYY-MM-DD dates to DD/MM/YY for official police diary prose."""
+    if not value or not isinstance(value, str):
+        return value
+    m = _ISO_DATE_RE.fullmatch(value.strip())
+    if not m:
+        return value
+    year, month, day = m.groups()
+    return f"{day}/{month}/{year[2:]}"
 
 
 class CaseDiaryGenerator:
@@ -30,18 +44,22 @@ class CaseDiaryGenerator:
         bnss_ref = " (धारा 192 BNSS)" if use_bns_modern else " (धारा 172 CrPC)"
         seizure_law = "धारा 105 एवं 107 BNSS" if use_bns_modern else "धारा 102/100 CrPC"
 
+        fir_date_disp = _format_police_date(meta.fir_date) or meta.fir_date
+        incident_date_disp = _format_police_date(meta.incident_date) or fir_date_disp
+
         # -------------------------------------------------------------
         # Para (01): Opening Paragraph (Commencement of Case Diary)
         # -------------------------------------------------------------
+        ps_label = meta.police_station if meta.police_station.endswith("थाना") else f"{meta.police_station} थाना"
         para_1_content = (
             f"आज का कांड दैनिकी लिखना प्रारंभ किया। "
-            f"थानाध्यक्ष महोदय के आदेशानुसार {meta.police_station} थाना कांड सं०-{meta.fir_number} "
-            f"दिनांक-{meta.fir_date} धारा-{meta.acts_and_sections} का अनुसंधान भार ग्रहण कर "
+            f"थानाध्यक्ष महोदय के आदेशानुसार {ps_label} कांड सं०-{meta.fir_number} "
+            f"दिनांक-{fir_date_disp} धारा-{meta.acts_and_sections} का अनुसंधान भार ग्रहण कर "
             f"अनुसंधान प्रक्रिया प्रारंभ किया{bnss_ref}।"
         )
         entries.append(CaseDiaryEntry(
             para_number="(01)",
-            date=meta.fir_date,
+            date=fir_date_disp,
             time=meta.fir_time or None,
             action_location="",
             content=para_1_content
@@ -68,10 +86,10 @@ class CaseDiaryGenerator:
 
         obs_parts: List[str] = [
             f"यह कांड वादी {vadi_details} के {vadi_doc} के आधार पर "
-            f"{meta.police_station} थाना (जिला-{meta.district}) में कांड सं०-{meta.fir_number} "
-            f"दिनांक-{meta.fir_date} को धारा {meta.acts_and_sections} के अंतर्गत "
+            f"{ps_label} (जिला-{meta.district}) में कांड सं०-{meta.fir_number} "
+            f"दिनांक-{fir_date_disp} को धारा {meta.acts_and_sections} के अंतर्गत "
             f"{accused_names_str} के विरुद्ध दर्ज किया गया है। "
-            f"घटना की तिथि {meta.incident_date or meta.fir_date} एवं घटनास्थल {meta.place_of_occurrence} अंकित है।"
+            f"घटना की तिथि {incident_date_disp} एवं घटनास्थल {meta.place_of_occurrence} अंकित है।"
         ]
 
         # The application is a source document: inserted exactly as received, and omitted
@@ -94,17 +112,28 @@ class CaseDiaryGenerator:
 
         b = meta.boundaries
         if b and (b.north or b.south or b.east or b.west):
-            obs_parts.append(
-                f"अंकित घटनास्थल की चौहद्दी: उत्तर-{b.north or ''}, दक्षिण-{b.south or ''}, "
-                f"पूरब-{b.east or ''}, पश्चिम-{b.west or ''}।"
-            )
+            boundary_lines = ["अंकित घटनास्थल की चौहद्दी निम्न प्रकार है :-"]
+            if b.north:
+                boundary_lines.append(f"उत्तर – {b.north}")
+            if b.south:
+                boundary_lines.append(f"दक्षिण – {b.south}")
+            if b.east:
+                boundary_lines.append(f"पूरब – {b.east}")
+            if b.west:
+                boundary_lines.append(f"पश्चिम – {b.west}")
+            obs_parts.append("\n".join(boundary_lines))
 
         if meta.seizure and meta.seizure.items:
-            items_lines = "; ".join([
-                f"{it.description}" + (f" ({it.exhibit_mark})" if it.exhibit_mark else "") + (f" {it.quantity}" if it.quantity else "")
-                for it in meta.seizure.items
-            ])
-            obs_parts.append(f"अंकित जप्ती/प्रदर्श विवरण [{seizure_law}]: {items_lines}।")
+            items_lines = [
+                f"{idx}. {it.description}"
+                + (f" ({it.exhibit_mark})" if it.exhibit_mark else "")
+                + (f" — {it.quantity}" if it.quantity else "")
+                for idx, it in enumerate(meta.seizure.items, 1)
+            ]
+            obs_parts.append(
+                f"अंकित जप्ती/प्रदर्श विवरण [{seizure_law}] निम्न प्रकार है :-\n"
+                + "\n".join(items_lines)
+            )
 
         if meta.deceased or meta.is_ud_case:
             dec = meta.deceased or meta.complainant
@@ -123,7 +152,7 @@ class CaseDiaryGenerator:
         para_2_content = "\n\n".join(obs_parts)
         entries.append(CaseDiaryEntry(
             para_number="(02)",
-            date=meta.fir_date,
+            date=fir_date_disp,
             time=None,
             action_location="कांड दैनिकी अवलोकन",
             content=para_2_content,
@@ -185,7 +214,7 @@ class CaseDiaryGenerator:
             date=target_date,
             time=None,
             action_location="",
-            content=f"आज का कांड दैनिकी लिखना प्रारंभ किया, इस कांड का केस कांड दैनिकी संख्या-{prev_num} दिनांक- {prev_date} को समर्पित किया जा चुका है।"
+            content=f"आज का कांड दैनिकी लिखना प्रारंभ किया, इस कांड का कांड दैनिकी संख्या-{prev_num} दिनांक- {prev_date} को समर्पित किया जा चुका है।"
         ))
         para_idx += 1
 

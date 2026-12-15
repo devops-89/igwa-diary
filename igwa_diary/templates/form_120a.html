@@ -58,7 +58,8 @@
         .official-header {
             width: 100%;
             margin-bottom: 4px;
-            font-size: 12px;
+            font-size: 11.5px;
+            font-weight: 700;
             color: #000;
         }
         .header-row-1 {
@@ -153,6 +154,7 @@
             width: 17%;
             padding: 4px 5px !important;
             font-size: 11px;
+            font-weight: 700;
             border-left: 1.2px solid #000;
             border-right: 1.2px solid #000;
             text-align: center;
@@ -185,9 +187,9 @@
         }
         .td-right .para-number {
             text-align: center;
-            font-weight: 600;
-            font-size: 12.5px;
-            margin: 6px 0 3px 0;
+            font-weight: 700;
+            font-size: 12px;
+            margin: 6px 0 4px 0;
         }
         .td-right .para-body {
             white-space: pre-wrap;
@@ -295,9 +297,10 @@
                             <div>थाना- {{ diary.police_station }} &nbsp;&nbsp;&nbsp;&nbsp; जिला- {{ diary.district }}</div>
                             <div>प्रथम इत्तिला रिपोर्ट सं- {{ diary.fir_number }} &nbsp;&nbsp;&nbsp;&nbsp; तिथि- {{ diary.fir_date }}</div>
                         </div>
+                        {% set is_subsequent = diary.diary_number not in ('01', '1') %}
                         <div class="header-row-4">
-                            <div>घटना की तिथि और स्थान- {{ diary.incident_date or 'पूर्ववत' }}, {{ diary.incident_place or 'पूर्ववत' }}</div>
-                            <div>धारा- {{ diary.acts_and_sections }}</div>
+                            <div>घटना की तिथि और स्थान- {% if is_subsequent or (diary.incident_date == 'पूर्ववत' and diary.incident_place == 'पूर्ववत') %}पूर्ववत{% else %}{{ diary.incident_date or 'पूर्ववत' }}, {{ diary.incident_place or 'पूर्ववत' }}{% endif %}</div>
+                            <div>धारा- {{ 'पूर्ववत' if is_subsequent else diary.acts_and_sections }}</div>
                         </div>
                     </div>
                 </th>

@@ -36,48 +36,58 @@ body {
     left: 15.3pt;
     top: 0;
     width: 571.2pt;
-    padding-top: 14.4pt;
-    font-size: 12pt;
-    line-height: 16.8pt;
+    padding-top: 12pt;
+    font-size: 11.2pt;
+    font-weight: 700;
+    line-height: 15.4pt;
     overflow-wrap: anywhere;
 }
 .hrow { display: flex; align-items: baseline; }
 .hrow > div { min-width: 0; white-space: pre-wrap; }
-.hrow + .hrow { margin-top: 10pt; }
+.hrow + .hrow { margin-top: 4pt; }
 /* Case details: both right-hand lines share one column, which widens leftwards for a long value. */
-.hgrid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(243.8pt, max-content); align-items: baseline; margin-top: 10pt; }
+.hgrid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(243.8pt, max-content); align-items: baseline; margin-top: 6pt; row-gap: 3pt; }
 .hgrid > div { min-width: 0; white-space: pre-wrap; }
-.h-form { flex: 0 0 311pt; }
-.h-supplement { flex: 1 1 0; }
+.h-form { flex: 0 0 215pt; }
+.h-supplement { flex: 1 1 0; text-align: center; }
 .h-ah { flex: 0 0 180.7pt; }
-.h-rule { flex: 0 0 97.7pt; }
+.h-rule { flex: 0 0 97.7pt; text-align: center; }
 .h-diary { flex: 1 1 0; }
-.h-left { padding-right: 6pt; }
+.h-left { padding-right: 8pt; }
 .h-right { max-width: 300pt; }
 .unit { display: inline-block; max-width: 100%; }
 
 /* Column headings */
-.col-head { position: absolute; font-size: 9pt; line-height: 12.2pt; overflow: hidden; }
-.col-head.left { left: 15.3pt; width: 105pt; }
-.col-head.right { left: 122.3pt; width: 464.2pt; text-align: center; }
+.col-head {
+    position: absolute;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    height: 46.9pt;
+    font-weight: 700;
+    overflow: hidden;
+    text-align: center;
+}
+.col-head.left { left: 9.9pt; width: 112.4pt; padding: 2pt 4pt; font-size: 8.6pt; line-height: 11.2pt; }
+.col-head.right { left: 122.3pt; width: 464.2pt; padding: 2pt 8pt; font-size: 11pt; line-height: 14pt; }
 
 /* Body: fixed 19.5% / 80.5% columns that content can never widen */
 .body { position: absolute; left: 9.9pt; width: 576.6pt; }
 /* A label hangs beside its paragraph; it delays later text only where two labels would collide. */
-.row { position: relative; width: 576.6pt; padding-top: 10pt; }
+.row { position: relative; width: 576.6pt; padding-top: 8pt; }
 .row.top { padding-top: 0; }
 .cell-left, .cell-right { min-width: 0; overflow: hidden; overflow-wrap: anywhere; }
-.cell-left { position: absolute; left: 0; width: 112.4pt; padding: 0 3.4pt 0 5.4pt; }
-.cell-right { width: 464.2pt; margin-left: 112.4pt; padding: 0 7.5pt 0 4.1pt; }
+.cell-left { position: absolute; left: 0; width: 112.4pt; padding: 0 5pt; text-align: center; font-size: 10.2pt; line-height: 14pt; font-weight: 700; }
+.cell-right { width: 464.2pt; margin-left: 112.4pt; padding: 0 9pt 0 8pt; }
 
 .left-item { white-space: pre-wrap; }
-.left-item + .left-item { margin-top: 9.3pt; }
-.left-item.date-label { padding-left: 19pt; }
-.left-item.date-value { padding-left: 11pt; }
+.left-item + .left-item { margin-top: 6pt; }
+.left-item.date-label { }
+.left-item.date-value { }
 .left-item.tight { margin-top: 0; }
 
-.para-number { text-align: center; padding-bottom: 9.6pt; }
-.para-body { white-space: pre-wrap; }
+.para-number { text-align: center; font-weight: 700; padding-bottom: 5pt; }
+.para-body { white-space: pre-wrap; text-align: justify; }
 .evidence-group + .para-body, .para-body + .para-body { padding-top: 4pt; }
 .row.top > .cell-right > .para-body:first-child,
 .row.top > .cell-right > .evidence-group:first-child { padding-top: 2pt; }
@@ -92,9 +102,9 @@ body {
 .evidence-details a { color: #00e; text-decoration: underline; }
 
 /* Submission and signature: right side of the investigation column, text centred */
-.submission-block { padding-top: 9pt; }
-.submission-inner { width: 150pt; margin-left: auto; margin-right: 46pt; text-align: center; line-height: 16.6pt; overflow-wrap: anywhere; }
-.sub-word { margin-bottom: 5pt; }
+.submission-block { padding-top: 10pt; }
+.submission-inner { width: 150pt; margin-left: auto; margin-right: 46pt; text-align: center; font-weight: 700; line-height: 16pt; overflow-wrap: anywhere; }
+.sub-word { margin-bottom: 4pt; }
 .signature-img { display: block; max-width: 140px; max-height: 48px; object-fit: contain; margin: 0 auto 4px auto; }
 </style>
 </head>
@@ -114,11 +124,12 @@ body {
             <div class="h-rule">(नियम-164)</div>
             <div class="h-diary"><span class="unit">केस-दैनिक सं0 {{ diary.diary_number }}</span>   <span class="unit">.................... विशेष रिपोर्ट{% if diary.special_case_no %} {{ diary.special_case_no }}{% endif %}.....................</span></div>
         </div>
+        {% set is_subsequent = diary.diary_number not in ('01', '1') %}
         <div class="hgrid">
             <div class="h-left"><span class="unit">थाना- {{ diary.police_station }}</span>   <span class="unit">जिला- {{ diary.district }}</span></div>
-            <div class="h-right"><span class="unit">प्रथम इत्तिला रिपोर्ट सं -{{ diary.fir_number }}</span> <span class="unit">तिथि -{{ diary.fir_date }}</span></div>
-            <div class="h-left">घटना की तिथि और स्थान -{{ diary.incident_date or 'पूर्ववत' }}, {{ diary.incident_place or 'पूर्ववत' }}</div>
-            <div class="h-right">धारा -{{ diary.acts_and_sections }}</div>
+            <div class="h-right"><span class="unit">प्रथम इत्तिला रिपोर्ट सं०- {{ diary.fir_number }}</span>  <span class="unit">तिथि- {{ diary.fir_date }}</span></div>
+            <div class="h-left">घटना की तिथि और स्थान- {% if is_subsequent or (diary.incident_date == 'पूर्ववत' and diary.incident_place == 'पूर्ववत') %}पूर्ववत{% else %}{{ diary.incident_date or 'पूर्ववत' }}, {{ diary.incident_place or 'पूर्ववत' }}{% endif %}</div>
+            <div class="h-right">धारा- {{ 'पूर्ववत' if is_subsequent else diary.acts_and_sections }}</div>
         </div>
     </div>
 
@@ -142,7 +153,7 @@ body {
             <div class="left-item date-value">{{ entry.date }}</div>
             {% endif %}
             {% if entry.time %}
-            <div class="left-item">{{ entry.time }}</div>
+            <div class="left-item">{{ entry.time if 'समय' in entry.time else 'समय- ' ~ entry.time }}{{ '' if ('बजे' in entry.time or 'Hrs' in entry.time or 'am' in entry.time|lower or 'pm' in entry.time|lower) else ' बजे' }}</div>
             {% endif %}
             {% endif %}
             {% if entry.title or entry.action_location %}
@@ -209,7 +220,7 @@ body {
                     {% endif %}
                     <div>{{ diary.submission_date or diary.diary_date or diary.fir_date }}</div>
                     <div>{{ diary.investigating_officer_rank or 'पु०अ०नि०' }}</div>
-                    <div>{{ diary.police_station }} थाना</div>
+                    <div>{{ diary.police_station }}{% if not diary.police_station.endswith('थाना') %} थाना{% endif %}</div>
                     {% endif %}
                 </div>
             </div>
@@ -250,7 +261,7 @@ body {
         ];
         for (const [x1, y1, x2, y2] of lines) {
             const line = document.createElementNS(SVG, "line");
-            Object.entries({ x1, y1, x2, y2, stroke: "#000", "stroke-width": 0.5, "stroke-linecap": "square" })
+            Object.entries({ x1, y1, x2, y2, stroke: "#000", "stroke-width": 0.65, "stroke-linecap": "square" })
                 .forEach(([name, value]) => line.setAttribute(name, value));
             svg.appendChild(line);
         }
@@ -273,12 +284,12 @@ body {
         drawFrame(page, top);
 
         const left = element("div", "col-head left");
-        for (const text of ["किस तिथि को (समय सहित)", "कार्रवाई की गई और किन-किन", "स्थान पर जाकर देखा गया"]) {
+        for (const text of ["किस तिथि को (समय सहित)", "कार्रवाई की गई और किन-किन", "स्थानों को जाकर देखा गया"]) {
             left.appendChild(element("div", "", text));
         }
-        left.style.top = top - 0.4 + "pt";
+        left.style.top = top + "pt";
         const right = element("div", "col-head right", "अन्वेषण का अभिलेख");
-        right.style.top = top + 22 + "pt";
+        right.style.top = top + "pt";
         const body = element("div", "body");
         body.style.top = top + TABLE.headHeight + "pt";
         body.style.height = TABLE.bottom - top - TABLE.headHeight + "pt";

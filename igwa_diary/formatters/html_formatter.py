@@ -9,8 +9,9 @@ diary out into A4 pages, so rendering depends on nothing outside this package.
 import base64
 import io
 import os
+import re
 from functools import lru_cache
-from typing import List
+from typing import List, Optional
 
 from jinja2 import Environment, FileSystemLoader
 from markupsafe import Markup
@@ -71,9 +72,42 @@ jinja_env = Environment(loader=FileSystemLoader(TEMPLATE_DIR), autoescape=True)
 jinja_env.filters["image_source"] = _image_source
 
 
+_ISO_DATE_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
+
+
+def _display_date(value: Optional[str]) -> Optional[str]:
+    """Display-only: converts ISO YYYY-MM-DD dates to DD/MM/YY to match Form 120A."""
+    if not value or not isinstance(value, str):
+        return value
+    m = _ISO_DATE_RE.fullmatch(value.strip())
+    if not m:
+        return value
+    year, month, day = m.groups()
+    return f"{day}/{month}/{year[2:]}"
+
+
+def _with_display_formatting(diary: CaseDiary) -> CaseDiary:
+    """Applies display-only Form 120A date normalization without mutating stored data."""
+    entries = [
+        entry.model_copy(update={"date": _display_date(entry.date)})
+        if entry.date and _ISO_DATE_RE.fullmatch(entry.date.strip()) else entry
+        for entry in diary.entries
+    ]
+    return diary.model_copy(update={
+        "fir_date": _display_date(diary.fir_date) or diary.fir_date,
+        "incident_date": _display_date(diary.incident_date),
+        "submission_date": _display_date(diary.submission_date),
+        "diary_date": _display_date(diary.diary_date),
+        "entries": entries,
+    })
+
+
 def _render(diaries: List[CaseDiary]) -> str:
     return jinja_env.get_template(TEMPLATE_NAME).render(
-        diaries=[_with_signature_image(_with_reflowed_application(diary)) for diary in diaries],
+        diaries=[
+            _with_display_formatting(_with_signature_image(_with_reflowed_application(diary)))
+            for diary in diaries
+        ],
         font_css=_font_css(),
     )
 

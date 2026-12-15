@@ -128,6 +128,20 @@ class FormLayoutTests(IsolatedDiaryTest):
         self.assertEqual(self.paragraph_numbers(document), list(range(1, 8)))
         self.assertIn("02", document[-1].get_text())
         self.assertNotIn("(06)", document[-1].get_text())
+        self.assertIn("घटना की तिथि और स्थान-", document[-1].get_text())
+        self.assertIn("धारा-", document[-1].get_text())
+
+    def test_iso_dates_normalize_to_police_format_in_pdf(self):
+        data = format_complete_case_diary_to_pdf([diary(
+            [paragraph(1, date="2025-03-22", time="14:10", action_location="प्राथमिकी")],
+            fir_date="2025-03-22", incident_date="2025-03-21", submission_date="2025-03-22",
+        )])
+        document = self.assert_form(data)
+        text = document[0].get_text()
+        self.assertIn("22/03/25", text)
+        self.assertIn("21/03/25", text)
+        self.assertIn("समय- 14:10 बजे", text)
+        self.assertNotIn("2025-03-22", text)
 
     def test_very_long_case_details_stay_inside_the_header(self):
         long = "बहुत लंबा विवरण " * 25
