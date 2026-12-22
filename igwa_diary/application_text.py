@@ -17,15 +17,11 @@ rendering only.
 import re
 from typing import Optional
 
-# A line counts as "full" (cut by the scanner at its page width, not by the author) when it
-# is at least this share of the longest line of the application, and at least this long.
-FULL_RATIO = 0.8
-MIN_FULL_LINE = 30
-# Lines longer than this are paragraphs the author typed, not OCR wraps: leave the text as is.
+# Keep adjacent long, already flowing paragraphs separate.
 MAX_WRAPPED_LINE = 160
 
-# A line that ends a sentence, a heading or a list item (or a broken word) is kept as it is.
-_ENDS_BLOCK = ("।", "॥", ".", "?", "!", ":", ";", "-", "–", "—", "…")
+_ENDS_BLOCK = ("॥", ":", ";", "-", "–", "—", "…")
+_ENDS_SENTENCE = ("।", ".", "?", "!")
 
 _INDENT = re.compile(r"^(?: {2,}|\t)")
 _WORD_END = r"(?![\wऀ-ॿ])"
@@ -47,14 +43,32 @@ _BLOCK_START = re.compile(
 )
 
 
-def _continues(previous: str, line: str, full_length: float) -> bool:
+_ADDRESS = re.compile(
+    r"^\s*(?:थानाध्यक्ष|थाना\s+प्रभारी|प्रभारी\s+निरीक्षक|(?:The\s+)?(?:Station House Officer|Officer in Charge))"
+    + _WORD_END, re.IGNORECASE
+)
+_HEADING = re.compile(
+    r"(?:घटना का विवरण|आवेदन पत्र|प्रार्थना पत्र|प्रार्थना|संलग्नक|विवरण|"
+    r"Application|Statement|Incident Details|Enclosures)\s*[:\-]?", re.IGNORECASE
+)
+
+
+def _continues(previous: str, line: str, wrapped: bool) -> bool:
     """True if `line` is the continuation of the running paragraph that `previous` ends."""
     before, after = previous.strip(), line.strip()
-    if not before or not after or len(before) < full_length:
+    if not before or not after or _INDENT.match(line) or _LIST_ITEM.match(line):
         return False
-    if before.endswith(_ENDS_BLOCK):
+    if before.endswith(_ENDS_BLOCK) or min(len(before), len(after)) > MAX_WRAPPED_LINE:
         return False
-    return not (_INDENT.match(line) or _LIST_ITEM.match(line) or _BLOCK_START.match(line))
+    # Structural lines need a boundary on both sides, even when very short.
+    if any(_BLOCK_START.match(part) or _ADDRESS.match(part) or _HEADING.fullmatch(part)
+           for part in (before, after)):
+        return False
+    if before.endswith(_ENDS_SENTENCE):
+        # Within an OCR-wrapped paragraph, a sentence can end exactly at a scan break.
+        return wrapped and len(after.split(None, 2)) >= 3
+    # Avoid turning a column of isolated names or identifiers into a sentence.
+    return len(before) >= 30 or " " in before or " " in after
 
 
 def reflow_application(text: str) -> str:
@@ -62,18 +76,17 @@ def reflow_application(text: str) -> str:
     if not text or "\n" not in text and "\r" not in text:
         return text
     lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
-    longest = max((len(line.strip()) for line in lines), default=0)
-    if longest < MIN_FULL_LINE or longest > MAX_WRAPPED_LINE:
-        return text
-    full_length = max(MIN_FULL_LINE, FULL_RATIO * longest)
-
-    result = lines[0]
+    result = [lines[0]]
+    wrapped = False
     for previous, line in zip(lines, lines[1:]):
-        if _continues(previous, line, full_length):
-            result += ("" if previous[-1:].isspace() else " ") + line
+        wrapped = _continues(previous, line, wrapped)
+        if wrapped:
+            if not previous[-1].isspace() and not line[0].isspace():
+                result.append(" ")
         else:
-            result += "\n" + line
-    return result
+            result.append("\n")
+        result.append(line)
+    return "".join(result)
 
 
 def reflow_in_content(content: str, application: Optional[str]) -> str:

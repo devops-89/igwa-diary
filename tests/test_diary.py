@@ -508,6 +508,8 @@ class TestDynamicCaseDiary(IsolatedDiaryTest):
                 **request, "progress": second_description, "progress_date": "22-02-2024",
             })
             self.assertEqual(second.status_code, 200, second.text)
+            self.assertEqual(second.json()["diary_id"], result["diary_id"])
+            self.assertEqual(second.json()["para_number"], "(06)")
             second_entry = self.db.case_diary_entries.find_one({"_id": ObjectId(second.json()["entry_id"])})
             self.assertEqual(second_entry["progressDate"], "22-02-2024")
             second_pdf = PdfReader(BytesIO(self.blobs[second.json()["diary_pdf_url"]]))
@@ -517,9 +519,11 @@ class TestDynamicCaseDiary(IsolatedDiaryTest):
 
             cumulative = client.get(f"/python/api/case/{case_id}/complete-diary/pdf")
             self.assertEqual(cumulative.status_code, 200)
-            pages = [page.extract_text().splitlines() for page in PdfReader(BytesIO(cumulative.content)).pages]
-            self.assertTrue(any("29-02-2024" in page and request["progress"] in page for page in pages))
-            self.assertTrue(any("22-02-2024" in page and second_description in page for page in pages))
+            # Adjacent rows can share a line in pypdf's extracted text.
+            pages = [page.extract_text() for page in PdfReader(BytesIO(cumulative.content)).pages]
+            self.assertTrue(any(all(value in page for value in (
+                "29-02-2024", request["progress"], "22-02-2024", second_description,
+            )) for page in pages), pages)
 
     def test_omitted_and_null_progress_dates_preserve_legacy_behavior(self):
         from io import BytesIO

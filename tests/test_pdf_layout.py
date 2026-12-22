@@ -107,6 +107,25 @@ class FormLayoutTests(IsolatedDiaryTest):
         for page in document:
             self.assertIn("TEST-1/26", page.get_text())  # the header repeats on every page
 
+    def test_long_final_progress_uses_space_above_each_bottom_border(self):
+        tokens = [f"P{i:04d}" for i in range(900)]
+        data = format_complete_case_diary_to_pdf([diary([
+            paragraph(1, "आवेदन FIR-END"),
+            paragraph(2, " जाँच ".join(tokens), progress_date="02-02-2024"),
+        ])])
+        document = self.assert_form(data)
+        self.assertGreater(len(document), 2)
+        self.assertIn("P0000", document[0].get_text())
+        for index in range(len(document) - 1):
+            page = document[index]
+            self.assertNotIn("समर्पित", page.get_text())
+            # Allow the border padding and a wrapped line, but no signature-sized gap.
+            self.assertLess(BOTTOM - max(w[3] for w in page.get_text("words")), 30)
+        printed = "".join(page.get_text() for page in document)
+        self.assertEqual(re.findall(r"P\d{4}", printed), tokens)
+        self.assertEqual(printed.count("समर्पित"), 1)
+        self.assertLess(printed.index(tokens[-1]), printed.index("समर्पित"))
+
     def test_diaries_start_on_new_pages_and_images_stay_in_their_column(self):
         sizes = [(1200, 600), (800, 1200), (60, 40), (1200, 1200), (300, 1200)]
         entries = [paragraph(1)]
@@ -179,6 +198,44 @@ class PublicationTests(IsolatedDiaryTest):
 
     def pages(self, data):
         return [page.read_contents() for page in pymupdf.open(stream=data, filetype="pdf")]
+
+    def test_open_fir_reflows_across_dates_until_lock(self):
+        with self.client() as client, patch("igwa_diary.llm_client.generate_progress_title", return_value="जाँच"):
+            case = client.post(ROOT + "/process-fir-payload", json={
+                "firNumber": "124/24", "fIRDate": "01/02/24", "policeStation": "कसबा",
+                "district": "पूर्णियाँ", "complaintName": "अजय", "legalSection": "BNS 303",
+                "application": "महोदय, घटना की जाँच करने की कृपा करें। " * 7 + "FIR-END",
+            }).json()
+            first, case_id = case["diary_id"], case["case_id"]
+            url = f"{ROOT}/case/{case_id}/progress"
+            for number, endpoint, fields in [
+                (3, url, {"progress": "बयान FIRST", "progress_date": "02-02-2024"}),
+                (4, f"{ROOT}/diary/{first}/progress", {"progress": "निरीक्षण SECOND"}),
+            ]:
+                result = client.post(endpoint, json=fields).json()
+                self.assertEqual(result["diary_id"], first)
+                self.assertEqual(result["para_number"], f"(0{number})")
+                self.assertEqual(result["diary_date"], "01/02/24")
+                doc = pymupdf.open(stream=self.blobs[result["pdf_download_url"]], filetype="pdf")
+                self.assertEqual(len(doc), 1)
+                text = doc[0].get_text()
+                self.assertIn("02-02-2024", text)
+                self.assertLess(text.index("FIR-END"), text.index("FIRST"))
+                self.assertEqual(text.count("समर्पित"), 1)
+                self.assertLess(text.index(fields["progress"].split()[-1]), text.index("समर्पित"))
+
+            photo = client.post(f"{ROOT}/{case_id}/evidence/upload", data={"evidence_category": "PHOTOGRAPH"},
+                                files={"files": ("small.png", png(160, 100), "image/png")}).json()
+            self.assertEqual(photo["diary_id"], first)
+            doc = pymupdf.open(stream=self.blobs[photo["pdf_download_url"]], filetype="pdf")
+            self.assertEqual(len(doc), 1)
+            self.assertTrue(doc[0].get_image_info())
+            locked = client.post(f"{ROOT}/diary/{first}/lock", json={}).json()
+            final = self.pages(self.blobs[locked["diary_pdf_url"]])
+            later = client.post(url, json={"progress": "AFTER", "progress_date": "02-02-2024"}).json()
+            self.assertEqual(later["diary_number"], "02")
+            cumulative = self.pages(self.blobs[later["pdf_download_url"]])
+            self.assertEqual(cumulative[:-1], final)
 
     def test_renderer_failure_saves_the_case_and_retry_publishes_it(self):
         with self.client() as client:

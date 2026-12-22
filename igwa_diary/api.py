@@ -961,15 +961,14 @@ def add_case_progress(case_id: str, req: CaseProgressRequest, authenticated_user
 
     - `progress` is the only required field.
     - `progress_date` selects the date in DD-MM-YYYY and defaults to today in Asia/Kolkata.
-    - If the selected diary is locked, the entry goes to the next available diary, created if
-      needed with the next diary number. The entry keeps the selected date.
+    - Entries keep their selected dates and share the latest diary until it is locked.
+      The next entry after locking starts a new numbered diary.
     - `pdf_download_url` / `download_url`: Blob URL of the cumulative case PDF (all diaries).
     - `diary_pdf_url`: Blob URL of the diary that received the entry.
     - The daily closure statement is not added here; it is added when the diary is locked.
     - `activity_time` comes from the server clock in Asia/Kolkata.
     - A short Hindi title is auto-generated via Gemini and stored once in MongoDB.
-    - Automatically selects or creates a date-wise diary and assigns the next
-      sequential paragraph number.
+    - Assigns the next sequential paragraph number.
     """
     return _add_progress(
         case_id, req, authenticated_user,
@@ -1064,8 +1063,8 @@ def _add_progress(case_id: str, req: AddProgressRequest, authenticated_user: str
 )
 def add_diary_progress(diary_id: str, req: ConversationProgressRequest, authenticated_user: AuthenticatedUser):
     """
-    Adds progress to the case of `diary_id`. The entry goes to today's open diary (or, if that
-    is locked, the next date's), which may differ from `diary_id`; see `diary_id` in the response.
+    Adds progress to the current open diary for this case, creating one after a lock.
+    The response identifies the diary that received the entry.
     """
     diary_doc = _require_diary(diary_id, authenticated_user)
     return _add_progress(str(diary_doc["caseId"]), req, authenticated_user)
@@ -1170,7 +1169,7 @@ def lock_diary(diary_id: str, authenticated_user: AuthenticatedUser, req: Option
     """
     Explicitly locks a Case Diary. Records timestamp, officer, digital signature,
     and audit trail, making that diary (only) read-only. Later progress goes to the
-    next date's diary.
+    next numbered diary.
 
     On a successful lock the statement
     `आज का कांड दैनिकी लिखना बंद किया। अनुसंधान जारी है।`

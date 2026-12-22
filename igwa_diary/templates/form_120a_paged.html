@@ -199,7 +199,7 @@ body {
             {% endfor %}
             {% endif %}
             {% if loop.last %}
-            <div class="block submission-block" data-kind="keep">
+            <div class="block submission-block{% if diary.is_locked %} final-signature{% endif %}" data-kind="keep">
                 <div class="submission-inner">
                     <div class="sub-word">समर्पित</div>
                     {% if diary.locking_signature %}
@@ -297,7 +297,7 @@ body {
         return body;
     }
 
-    let reserve = 0;                          // height held back so the signature stays with its content
+    let reserve = 0;                          // Only keep the final signature with the lock statement.
     const limit = body => body.getBoundingClientRect().bottom - BOTTOM_PADDING * PX - reserve;
     // The newest paragraph and its left-column label must both end above the bottom border.
     const fits = body => !body.lastElementChild || Array.from(body.lastElementChild.children)
@@ -317,7 +317,7 @@ body {
     }
 
     // Scales an image to the space left, never stretching or cropping it.
-    function sizeFigure(figure, body, cell) {
+    function sizeFigure(figure, body, cell, signatureHeight) {
         const image = figure.querySelector("img.evidence-image");
         const { naturalWidth: width, naturalHeight: height } = image;
         image.style.width = "0px";
@@ -329,7 +329,9 @@ body {
             - (lead ? lead.getBoundingClientRect().height : 0) - figure.getBoundingClientRect().height - 1;
         const full = Math.min(maxWidth / width, fullPage / height, 1);
         const here = Math.min(maxWidth / width, (available - 1) / height, 1);
-        const scale = here >= full * MIN_FIT ? here : full;
+        // Prefer room for the signature when the preview remains readable.
+        const withSignature = Math.min(here, (available - signatureHeight - 1) / height);
+        const scale = withSignature >= full * MIN_FIT ? withSignature : (here >= full * MIN_FIT ? here : full);
         image.style.width = width * scale + "px";
         image.style.height = height * scale + "px";
     }
@@ -385,15 +387,17 @@ body {
                 const block = queue.shift();
                 const kind = block.dataset.kind;
                 reserve = 0;
-                if (kind !== "lead" && queue.length && queue[0].classList.contains("submission-block")) {
+                let signatureHeight = 0;
+                if (kind !== "lead" && queue[0]?.classList.contains("submission-block")) {
                     const signature = queue[0].cloneNode(true);
                     cell.appendChild(signature);
-                    reserve = signature.getBoundingClientRect().height;
+                    signatureHeight = signature.getBoundingClientRect().height;
+                    if (signature.classList.contains("final-signature")) reserve = signatureHeight;
                     signature.remove();
                 }
                 cell.appendChild(block);
                 if (kind === "lead" && labelled) placeLabel(row, block);
-                if (kind === "figure") sizeFigure(block, body, cell);
+                if (kind === "figure") sizeFigure(block, body, cell, signatureHeight - reserve);
                 if (fits(body)) continue;
 
                 const onlyNumber = Array.from(cell.children).every(node => node === block || node.dataset.kind === "lead");

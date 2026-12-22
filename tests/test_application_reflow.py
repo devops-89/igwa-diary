@@ -43,6 +43,16 @@ def ocr_application(words=150):
     )
 
 
+def hindi_application():
+    body = "\n".join(
+        f"मैंने दिनांक 18-02-2024 को\nरात्रि 09:30 बजे\nअजय कुमार के साथ\n"
+        f"घटनास्थल पर जाकर\nCCTV रिकॉर्ड संख्या H{i:03d}\nकी जाँच की।"
+        for i in range(36)
+    )
+    return ("सेवा में,\nथानाध्यक्ष महोदय,\nकसबा थाना, पूर्णियाँ।\n\nविषय: चोरी के संबंध में।\nमहोदय,\n"
+            + body + "\n\nभवदीय,\nअजय कुमार\nमोबाइल: 9876543210")
+
+
 def words_in(data):
     return [w.strip(".,") for page in pymupdf.open(stream=data, filetype="pdf")
             for w in page.get_text("text").split() if re.fullmatch(r"w\d{3,4}\W?", w)]
@@ -71,6 +81,15 @@ def render(application, reflow=True):
 
 
 class ReflowRuleTests(unittest.TestCase):
+    def test_short_fragments_survive_mixed_ocr_line_lengths(self):
+        sample = hindi_application() + "\n\n" + "लंबा विवरण " * 25 + "।"
+        result = self.assertOnlyWhitespaceChanged(sample)
+        self.assertIn("महोदय,\nमैंने दिनांक 18-02-2024 को रात्रि 09:30 बजे अजय कुमार के साथ "
+                      "घटनास्थल पर जाकर CCTV रिकॉर्ड संख्या H000 की जाँच की।", result)
+        self.assertIn("\n\nभवदीय,\nअजय कुमार\nमोबाइल: 9876543210", result)
+        self.assertIn("सेवा में,\nथानाध्यक्ष महोदय,\nकसबा थाना, पूर्णियाँ।", result)
+        self.assertIn("H000 की जाँच की। मैंने दिनांक", result)
+
     def assertOnlyWhitespaceChanged(self, original):
         result = reflow_application(original)
         self.assertEqual(squash(result), squash(original))
@@ -185,6 +204,29 @@ class ReflowRuleTests(unittest.TestCase):
 
 class ReflowPdfTests(unittest.TestCase):
     """Real Chromium rendering of the Form 120A page."""
+
+    def test_hindi_fragments_wrap_inside_investigation_column(self):
+        application = hindi_application()
+        data = render(application)
+        document = pymupdf.open(stream=data, filetype="pdf")
+        self.assertGreater(len(document), 1)
+        printed = "".join(page.get_text() for page in document)
+        column = pymupdf.Rect(122.3, 160, 586.5, 838.5)
+        body = squash("".join(page.get_text(clip=column) for page in document))
+        original = squash(application)
+        start = body.index(original[:12])
+        self.assertEqual(body[start:start + len(original)], original)
+        self.assertEqual(re.findall(r"H\d{3}", printed), [f"H{i:03d}" for i in range(36)])
+        self.assertEqual(printed.count("18-02-2024"), 36)
+        self.assertEqual(printed.count("09:30"), 36)
+        for page in document:
+            lines = [line["bbox"] for block in page.get_text("dict")["blocks"] if block["type"] == 0
+                     for line in block["lines"] if line["bbox"][0] > 122.3 and line["bbox"][1] > 160]
+            self.assertTrue(any(x1 > 555 for _, _, x1, _ in lines))
+            for x0, _, x1, y1 in lines:
+                self.assertGreaterEqual(x0, 129)
+                self.assertLess(x1, 586.5)  # right border, including glyph overhang
+                self.assertLess(y1, 838.5)
 
     def test_application_uses_the_full_column_width(self):
         application = ocr_application()

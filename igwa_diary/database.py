@@ -925,12 +925,8 @@ def get_or_create_diary_for_date(
     include_opening_paragraph: bool = True,
 ) -> Tuple[Dict[str, Any], bool]:
     """
-    Returns the open diary that receives work done on `activity_date` (one diary per date):
-    - The diary of that date, if it is OPEN.
-    - If that diary is LOCKED, the same rule is applied to the next date, and so on.
-    - A date without a diary gets a new OPEN one with the next sequential diaryNo.
-    Progress callers can start the new diary with the submitted entry.
-    Locked diaries are only read, never changed.
+    Reuse the latest diary while open. After locking, assign the next diary
+    the first unused date starting at the activity date. Entry dates stay independent.
     Returns (diary_doc, created_new).
     """
     creator_id = _require_actor_id(user_id)
@@ -941,20 +937,15 @@ def get_or_create_diary_for_date(
     requested_date = normalize_date_label(activity_date)
 
     existing_diaries = list(diaries_coll.find({"caseId": str(case_id), "deletedAt": None}).sort("diaryNo", 1))
+    # Older cases may contain multiple open diaries. Append in diary number order.
+    if existing_diaries and not existing_diaries[-1].get("isLocked", False):
+        return existing_diaries[-1], False
+
+    used_dates = {normalize_date_label(d["diaryDate"]) for d in existing_diaries if d.get("diaryDate")}
     norm_date = requested_date
-    while True:
-        same_date = [
-            d for d in existing_diaries
-            if d.get("diaryDate") and normalize_date_label(d.get("diaryDate")) == norm_date
-        ]
-        open_diaries = [d for d in same_date if not d.get("isLocked", False)]
-        if open_diaries:
-            return open_diaries[-1], False
-        if not same_date:
-            break
+    while norm_date in used_dates:
         norm_date = _next_date_label(norm_date)
 
-    # Create a new daily diary for this date
     next_diary_no = max([int(d.get("diaryNo", 0)) for d in existing_diaries], default=0) + 1
     diary_oid = ObjectId()
     diary_id_str = str(diary_oid)
@@ -1056,8 +1047,7 @@ def add_progress_entry_to_mongodb(
     progress_date: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
-    Adds an investigation progress entry to the appropriate date-wise diary; if that
-    diary is locked, to the next date's diary. The entry keeps the actual activity date.
+    Append progress to the open diary, retaining the actual activity date.
     Every call creates its own entry with the next paragraph number: progress is never
     merged into an existing paragraph, in particular not into the case introduction and
     original application (paragraph 02 of Diary 01).
@@ -1079,12 +1069,8 @@ def add_progress_entry_to_mongodb(
             raise ValueError(f"Diary {diary_id} not found.")
         if str(diary_doc.get("caseId")) != str(case_id):
             raise ValueError("Diary does not belong to the specified case_id.")
-        # Another diary takes the entry if this one is locked or belongs to a different date
-        wanted_date = activity_date or diary_doc.get("diaryDate")
-        if diary_doc.get("isLocked", False) or (
-            diary_doc.get("diaryDate")
-            and normalize_date_label(wanted_date) != normalize_date_label(diary_doc.get("diaryDate"))
-        ):
+        if diary_doc.get("isLocked", False):
+            wanted_date = activity_date or diary_doc.get("diaryDate")
             diary_doc, _ = get_or_create_diary_for_date(
                 case_id, wanted_date, user_id=created_by, include_opening_paragraph=False,
             )
