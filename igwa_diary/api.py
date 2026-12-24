@@ -364,7 +364,24 @@ def _existing_diary_response(case_id: str, diary_doc: Dict[str, Any]) -> ApiResp
     )
 
 
+class DiaryDetails(BaseModel):
+    diary_id: str
+    diaryNo: str
+    isDiaryLocked: bool
+
+
+def _diary_details(doc):
+    number = doc.get("diaryNo")
+    locked = doc.get("isLocked")
+    if not doc.get("_id") or not str(number).isdigit() or not isinstance(locked, bool):
+        return {}
+    return {"diary_details": DiaryDetails(
+        diary_id=str(doc["_id"]), diaryNo=str(number).zfill(2), isDiaryLocked=locked,
+    ).model_dump()}
+
+
 class FIRResponse(ApiResponse):
+    diary_details: Optional[DiaryDetails] = None
     conversation_id: str
 
 
@@ -431,7 +448,8 @@ def _record_fir(history, response, fir_number, operation_id, case_created):
          {**fir, "diary_number": response.case_diary.diary_number, "diary_reused": response.diary_reused,
           "pdf_status": response.pdf_status, "pdf_download_url": response.pdf_download_url}),
     ])
-    return FIRResponse(**record_result(history, response.model_dump(), f"fir/{operation_id}", response.case_id, events))
+    fields = _diary_details(get_diary_from_mongodb(response.diary_id) or {})
+    return FIRResponse(**fields, **record_result(history, response.model_dump(), f"fir/{operation_id}", response.case_id, events))
 
 
 @router.post(
@@ -695,6 +713,7 @@ def list_case_diaries(case_id: str, authenticated_user: AuthenticatedUser):
             pdf_url = finalized_pdf_url(d, entries) or current_pdf_url(d, entries)
             diaries.append({
                 "diary_id": d_id,
+                **_diary_details(d),
                 "case_id": d.get("caseId"),
                 "diary_no": d.get("diaryNo"),
                 "diary_number": str(d.get("diaryNo", 1)).zfill(2),
@@ -1029,6 +1048,7 @@ def _add_progress(case_id: str, req: AddProgressRequest, authenticated_user: str
             "message": message,
             "entry_id": str(entry_doc["_id"]),
             "diary_id": entry_doc["caseDiaryId"],
+            **_diary_details(target),
             "case_id": case_id,
             "title": entry_doc.get("title", ""),
             "para_number": entry_doc["paraNumber"],
@@ -1141,6 +1161,7 @@ def update_progress(entry_id: str, req: UpdateProgressRequest, authenticated_use
             "success": True,
             "message": message,
             "entry": _serialize_doc(updated),
+            **_diary_details(diary_doc),
             **pdf,
         }
     except PermissionError as pe:
@@ -1210,6 +1231,7 @@ def lock_diary(diary_id: str, authenticated_user: AuthenticatedUser, req: Option
             "status": "LOCKED",
             "locked_at": locked_doc.get("lockedAt").isoformat() if isinstance(locked_doc.get("lockedAt"), datetime.datetime) else locked_doc.get("lockedAt"),
             "locking_signature": _serialize_doc(locked_doc.get("lockingSignature")),
+            **_diary_details(locked_doc),
             **pdf,
         }
         refs = {"case_id": case_id, "diary_id": str(locked_doc["_id"])}
@@ -1242,7 +1264,7 @@ def sync_diary_pdf(diary_id: str, authenticated_user: AuthenticatedUser):
     pdf = _publish_pdfs(str(diary_doc.get("caseId")), diary_id)
     if "pdf_error" in pdf:
         raise HTTPException(status_code=502, detail=pdf["pdf_error"])
-    return {"success": True, "diary_id": diary_id, **pdf}
+    return {"success": True, "diary_id": diary_id, **_diary_details(diary_doc), **pdf}
 
 
 # ==============================================================================
@@ -1282,6 +1304,7 @@ class EvidenceUploadItem(BaseModel):
 
 
 class EvidenceUploadResponse(BaseModel):
+    diary_details: Optional[DiaryDetails] = None
     success: bool
     message: str
     case_id: str
@@ -1434,6 +1457,7 @@ def upload_evidence(
                     if failed else "Evidence uploaded successfully"),
         "case_id": case_id,
         "diary_id": selected_diary_id,
+        **_diary_details(get_diary_from_mongodb(selected_diary_id) or {}),
         "diary_no": int(target["diaryNo"]),
         "diary_date": target["diaryDate"],
         "count": len(records),
