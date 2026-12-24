@@ -316,9 +316,13 @@
             <tr>
                 <td class="td-left">
                     {% if uploaded %}
-                    <span class="action-tag">साक्ष्य</span>
-                    <div class="date-val">{{ uploaded.uploadDate or entry.date }}</div>
+                    {% if loop.first and (entry.date or uploaded.uploadDate) %}
+                    <div class="date-val">दिनांक-{{ entry.date or uploaded.uploadDate }}</div>
+                    {% elif (entry.date or uploaded.uploadDate) and loop.index0 > 0 and diary.entries[loop.index0 - 1].date != (entry.date or uploaded.uploadDate) %}
+                    <div class="date-val">दिनांक-{{ entry.date or uploaded.uploadDate }}</div>
+                    {% endif %}
                     <div class="time-val">{{ uploaded.uploadTime or entry.time or '' }}</div>
+                    <span class="action-tag">{{ entry.title or entry.action_location or 'साक्ष्य' }}</span>
                     {% else %}
                     {% if loop.first and entry.date %}
                     <div class="date-val">दिनांक-{{ entry.date }}</div>
@@ -354,6 +358,7 @@
                     {% if entry.evidence_refs %}
                     {% if entry.evidence_refs[0].uploadedEvidence %}
                     {% for ref in entry.evidence_refs %}
+                    {% if ref.description %}<div class="para-body">{{ ref.description }}</div>{% endif %}
                     {% if ref.preview %}
                     <div class="evidence-container">
                         <div class="evidence-image-box">
@@ -361,11 +366,8 @@
                         </div>
                     </div>
                     {% endif %}
-                    <div>साक्ष्य संख्या: <a href="{{ ref.url }}">{{ ref.evidenceId }}</a></div>
-                    {% if ref.photoStatement %}<div class="para-body">{{ ref.photoStatement }}</div>{% endif %}
-                    <div>प्रकार: {{ ref.typeLabel }}</div>
-                    <div>मूल फ़ाइल का नाम: {{ ref.filename }}</div>
-                    {% if ref.description %}<div class="para-body">{{ ref.description }}</div>{% endif %}
+                    {% if ref.photoStatement and not ref.description %}<div class="para-body">{{ ref.photoStatement }}</div>{% endif %}
+                    <div>साक्ष्य संख्या: <a href="{{ ref.url }}">{{ ref.evidenceId }}</a> | प्रकार: {{ ref.typeLabel }} | मूल फ़ाइल का नाम: {{ ref.filename }}</div>
                     {% endfor %}
                     {% else %}
                     <div class="evidence-refs">

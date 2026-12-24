@@ -98,7 +98,7 @@ body {
 .para-number + .evidence-group.evidence-gallery { padding-top: 2pt; }
 .evidence-image { display: block; margin: 0 auto 6pt auto; max-width: 100%; object-fit: contain; }
 .evidence-details { max-width: 100%; white-space: pre-wrap; overflow-wrap: anywhere; }
-.evidence-meta { font-size: 9pt; line-height: 12.6pt; }
+.evidence-meta { font-size: 8.5pt; line-height: 11.5pt; color: #333; text-align: center; }
 .evidence-details a { color: #00e; text-decoration: underline; }
 
 /* Submission and signature: right side of the investigation column, text centred */
@@ -139,9 +139,15 @@ body {
     <article class="entry">
         <div class="entry-left">
             {% if uploaded %}
-            <div class="left-item">साक्ष्य</div>
-            <div class="left-item tight">{{ uploaded.uploadDate or entry.date or '' }}</div>
-            <div class="left-item tight">{{ uploaded.uploadTime or entry.time or '' }}</div>
+            {% if loop.first and (entry.date or uploaded.uploadDate) %}
+            <div class="left-item date-value">दिनांक-{{ entry.date or uploaded.uploadDate }}</div>
+            {% elif (entry.date or uploaded.uploadDate) and loop.index0 > 0 and diary.entries[loop.index0 - 1].date != (entry.date or uploaded.uploadDate) %}
+            <div class="left-item date-value">दिनांक-{{ entry.date or uploaded.uploadDate }}</div>
+            {% endif %}
+            {% if uploaded.uploadTime or entry.time %}
+            <div class="left-item tight">समय- {{ uploaded.uploadTime or entry.time }} बजे</div>
+            {% endif %}
+            <div class="left-item action-tag">{{ entry.title or entry.action_location or 'साक्ष्य' }}</div>
             {% else %}
             {% if entry.progress_date %}
             {% if loop.first %}<div class="left-item date-label">दिनांक</div>{% endif %}
@@ -184,22 +190,20 @@ body {
             {% endfor %}
             {% if uploaded %}
             {% for ref in entry.evidence_refs %}
-            <div class="block evidence-group" data-kind="{{ 'figure' if ref.preview else 'keep' }}">
-                {% if ref.preview %}
-                <img class="evidence-image" src="{{ ref.preview }}" alt="संलग्न साक्ष्य">
-                {% elif inline_statement and loop.first %}
-                <div class="evidence-details">{{ entry.content }}</div>
-                {% endif %}
-                <div class="evidence-details">साक्ष्य संख्या: <a href="{{ ref.url }}">{{ ref.evidenceId }}</a></div>
-                {% if ref.photoStatement %}
-                <div class="evidence-details">{{ ref.photoStatement }}</div>
-                {% endif %}
-                <div class="evidence-details evidence-meta">प्रकार: {{ ref.typeLabel }}</div>
-                <div class="evidence-details evidence-meta">मूल फ़ाइल का नाम: {{ ref.filename }}</div>
-            </div>
             {% if ref.description %}
             <div class="block para-body" data-kind="text">{{ ref.description }}</div>
             {% endif %}
+            <div class="block evidence-group" data-kind="{{ 'figure' if ref.preview else 'keep' }}">
+                {% if ref.preview %}
+                <img class="evidence-image" src="{{ ref.preview }}" alt="संलग्न साक्ष्य">
+                {% elif inline_statement and loop.first and not ref.description %}
+                <div class="evidence-details">{{ entry.content }}</div>
+                {% endif %}
+                {% if ref.photoStatement and not ref.description %}
+                <div class="evidence-details">{{ ref.photoStatement }}</div>
+                {% endif %}
+                <div class="evidence-details evidence-meta">साक्ष्य संख्या: <a href="{{ ref.url }}">{{ ref.evidenceId }}</a> | प्रकार: {{ ref.typeLabel }} | मूल फ़ाइल का नाम: {{ ref.filename }}</div>
+            </div>
             {% endfor %}
             {% else %}
             {% for ref in entry.evidence_refs or [] %}
