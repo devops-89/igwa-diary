@@ -277,17 +277,17 @@ class ReflowApiTests(IsolatedDiaryTest):
         application = ocr_application()
         with self.client() as client:
             data = self.create(client, application)
-            para2 = next(e for e in database.get_entries_for_diary_from_mongodb(data["diary_id"])
-                         if e["paraNumber"] == "(02)")
-            self.assertIn(f"{HEADING}\n{application}", para2["entryText"]["hi"])
+            para1 = next(e for e in database.get_entries_for_diary_from_mongodb(data["diary_id"])
+                         if e["paraNumber"] == "(01)")
+            self.assertIn(f"{HEADING}\n{application}", para1["entryText"]["hi"])
             self.assertEqual(self.db.cases.find_one({"_id": ObjectId(data["case_id"])})
                              ["rawFirMetadata"]["complaint_text"], application)
-            self.assertIn(f"{HEADING}\n{application}", data["case_diary"]["entries"][1]["content"])
-            self.assertIn(application, client.get(f"{ROOT}/diary/{data['diary_id']}").json()["entries"][1]["content"])
+            self.assertIn(f"{HEADING}\n{application}", data["case_diary"]["entries"][0]["content"])
+            self.assertIn(application, client.get(f"{ROOT}/diary/{data['diary_id']}").json()["entries"][0]["content"])
             complete = client.get(f"{ROOT}/case/{data['case_id']}/complete-diary").json()
-            self.assertIn(f"{HEADING}\n{application}", complete["diaries"][0]["entries"][1]["content"])
+            self.assertIn(f"{HEADING}\n{application}", complete["diaries"][0]["entries"][0]["content"])
             self.assertNotIn("application_text", str(complete) + str(data))
-            self.assertNotIn("application_text", self.db.case_diary_entries.find_one({"paraNumber": "(02)"}))
+            self.assertNotIn("application_text", self.db.case_diary_entries.find_one({"paraNumber": "(01)"}))
             # Published PDFs show the reflowed text.
             self.assertGreater(right_edge(self.blobs[data["diary_pdf_url"]]), 540)
 
@@ -320,7 +320,7 @@ class ReflowApiTests(IsolatedDiaryTest):
         application = ocr_application()
         with self.client() as client:
             data = self.create(client, application)
-            stored = self.db.case_diary_entries.find_one({"caseDiaryId": data["diary_id"], "paraNumber": "(02)"})
+            stored = self.db.case_diary_entries.find_one({"caseDiaryId": data["diary_id"], "paraNumber": "(01)"})
             self.assertEqual(client.post(f"{ROOT}/diary/{data['diary_id']}/sync-pdf").status_code, 200)
             self.assertEqual(client.get(f"{ROOT}/download-pdf/{data['diary_id']}").status_code, 200)
             self.assertEqual(self.db.case_diary_entries.find_one({"_id": stored["_id"]}), stored)
@@ -329,7 +329,7 @@ class ReflowApiTests(IsolatedDiaryTest):
         with self.client() as client:
             data = self.create(client, None)
             self.assertEqual(data["pdf_status"], "current")
-            self.assertNotIn(HEADING, data["case_diary"]["entries"][1]["content"])
+            self.assertNotIn(HEADING, data["case_diary"]["entries"][0]["content"])
 
 
 if __name__ == "__main__":

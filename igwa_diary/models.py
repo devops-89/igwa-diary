@@ -135,6 +135,7 @@ class FIRMetadata(BaseModel):
     special_case_no: Optional[str] = Field(None, description="विशेष रिपोर्ट केस सं०")
     vs_name: Optional[str] = Field(None, description="बनाम")
     supplement_label: Optional[str] = Field(None, description="पूरक दैनिकी लेबल (उदा० पूरक-02)")
+    diary_date: Optional[str] = Field(None, description="दैनिकी की तिथि (DD/MM/YY)")
 
 
 class CaseDiaryEntry(BaseModel):
@@ -372,6 +373,8 @@ def parse_fir_metadata_from_dict(raw: Dict[str, Any]) -> Optional[FIRMetadata]:
         images = []
 
 
+    diary_date_raw = _to_str(c_src.get("diary_date") or c_src.get("diarydate") or "")
+
     # Construct and return validated model
     return FIRMetadata(
         state=state,
@@ -390,7 +393,8 @@ def parse_fir_metadata_from_dict(raw: Dict[str, Any]) -> Optional[FIRMetadata]:
         investigating_officer_name=io_name,
         investigating_officer_rank=io_rank,
         complaint_text=complaint_text,
-        evidence_images=images
+        evidence_images=images,
+        diary_date=diary_date_raw or None,
     )
 
 

@@ -4,12 +4,14 @@ Generates authentic Form 120A (अनुसूची 47, प्रपत्र 1
 under BNSS Section 192 (formerly CrPC Section 172) based purely on input metadata.
 """
 
+import datetime
 import re
 from typing import List, Optional, Dict
 from igwa_diary.models import FIRMetadata, CaseDiary, CaseDiaryEntry, DIARY_CLOSING_STATEMENT
 from igwa_diary.bns_mapper import get_investigation_checklist
 
 _ISO_DATE_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
+_IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
 
 
 def _format_police_date(value: Optional[str]) -> Optional[str]:
@@ -29,45 +31,36 @@ class CaseDiaryGenerator:
     def __init__(self):
         pass
 
-    def generate_diary_01(self, meta: FIRMetadata, use_bns_modern: bool = True) -> CaseDiary:
+    def generate_diary_01(
+        self,
+        meta: FIRMetadata,
+        use_bns_modern: bool = True,
+        diary_date: Optional[str] = None,
+    ) -> CaseDiary:
         """
-        Dynamically generates Case Diary 01 strictly following Page 1 of the official Bihar Police Form 120A reference:
-        - Left Column: ONLY 'दिनांक', date, and 'कांड दैनिकी अवलोकन'.
-        - Right Column: Exactly TWO numbered paragraphs:
-          (01) Opening paragraph (commencement of Case Diary).
-          (02) Consolidated 'कांड दैनिकी अवलोकन' narrative with all verified FIR/case details.
-        The daily closure statement is NOT added here; it is appended as (03) when
-        the diary is locked.
-        Never fabricates unverified inspections, witness statements, raids, or arrests.
+        Dynamically generates Case Diary 01 matching the official Bihar Police Form 120A layout:
+        - Left Column: diary date ('दिनांक-...'), time ('समय-...'), and 'प्राथमिकी'.
+        - Right Column: Single paragraph (01) with FIR registration, IO assignment, and
+          verbatim complainant application/fardbeyan (plus any verified FIR metadata).
+        `diary_date` is independent of `meta.fir_date` (case registration date) and defaults
+        to the current IST date when not explicitly supplied.
+        The daily closure statement is appended only when the diary is locked.
         """
         entries: List[CaseDiaryEntry] = []
-        bnss_ref = " (धारा 192 BNSS)" if use_bns_modern else " (धारा 172 CrPC)"
         seizure_law = "धारा 105 एवं 107 BNSS" if use_bns_modern else "धारा 102/100 CrPC"
 
         fir_date_disp = _format_police_date(meta.fir_date) or meta.fir_date
         incident_date_disp = _format_police_date(meta.incident_date) or fir_date_disp
+        target_diary_date = (
+            _format_police_date(diary_date)
+            or _format_police_date(getattr(meta, "diary_date", None))
+            or datetime.datetime.now(_IST).strftime("%d/%m/%y")
+        )
 
         # -------------------------------------------------------------
-        # Para (01): Opening Paragraph (Commencement of Case Diary)
+        # Para (01): Consolidated प्राथमिकी (Opening + FIR + Application)
         # -------------------------------------------------------------
         ps_label = meta.police_station if meta.police_station.endswith("थाना") else f"{meta.police_station} थाना"
-        para_1_content = (
-            f"आज का कांड दैनिकी लिखना प्रारंभ किया। "
-            f"थानाध्यक्ष महोदय के आदेशानुसार {ps_label} कांड सं०-{meta.fir_number} "
-            f"दिनांक-{fir_date_disp} धारा-{meta.acts_and_sections} का अनुसंधान भार ग्रहण कर "
-            f"अनुसंधान प्रक्रिया प्रारंभ किया{bnss_ref}।"
-        )
-        entries.append(CaseDiaryEntry(
-            para_number="(01)",
-            date=fir_date_disp,
-            time=meta.fir_time or None,
-            action_location="",
-            content=para_1_content
-        ))
-
-        # -------------------------------------------------------------
-        # Para (02): Consolidated कांड दैनिकी अवलोकन
-        # -------------------------------------------------------------
         vadi_doc = "फर्दब्यान" if meta.is_fardbeyan else "लिखित आवेदन"
         accused_names_str = ", ".join([a.name for a in meta.accused if a.name]) if meta.accused else "अज्ञात अभियुक्त"
 
@@ -84,21 +77,27 @@ class CaseDiaryGenerator:
         if c.district:
             vadi_details += f" जिला- {c.district}"
 
-        obs_parts: List[str] = [
-            f"यह कांड वादी {vadi_details} के {vadi_doc} के आधार पर "
-            f"{ps_label} (जिला-{meta.district}) में कांड सं०-{meta.fir_number} "
-            f"दिनांक-{fir_date_disp} को धारा {meta.acts_and_sections} के अंतर्गत "
-            f"{accused_names_str} के विरुद्ध दर्ज किया गया है। "
+        intro_text = (
+            f"पार्श्व में अंकित तिथि व समय को वादी {vadi_details} का {vadi_doc} थाना पर प्राप्त हुआ "
+            f"जिसके आधार पर थानाध्यक्ष महोदय {ps_label} (जिला-{meta.district}) के द्वारा "
+            f"{ps_label} कांड सं०-{meta.fir_number} दिनांक-{fir_date_disp} धारा-{meta.acts_and_sections} "
+            f"के अंतर्गत {accused_names_str} के विरुद्ध दर्ज कर कांड का अनुसंधान भार मुझे सौंपा गया। "
+            f"आदेशानुसार कांड का अनुसंधान भार ग्रहण किया। "
             f"घटना की तिथि {incident_date_disp} एवं घटनास्थल {meta.place_of_occurrence} अंकित है।"
-        ]
+        )
+
+        obs_parts: List[str] = []
 
         # The application is a source document: inserted exactly as received, and omitted
         # together with its heading when none was received.
         if meta.complaint_text and meta.complaint_text.strip():
             obs_parts.append(
+                f"{intro_text}\n"
                 f"वादी द्वारा प्रस्तुत मूल {vadi_doc} का विवरण निम्न प्रकार है :-\n"
                 f"{meta.complaint_text}"
             )
+        else:
+            obs_parts.append(intro_text)
 
         if meta.sho_order and meta.sho_order.strip():
             obs_parts.append(f"थानाध्यक्ष का आदेश: {meta.sho_order.strip()}")
@@ -149,13 +148,13 @@ class CaseDiaryGenerator:
             if w_names:
                 obs_parts.append(f"प्राथमिकी में अंकित साक्षीगण: {w_names} (बयान/सत्यापन अनुसंधान में अपेक्षित)।")
 
-        para_2_content = "\n\n".join(obs_parts)
+        para_1_content = "\n\n".join(obs_parts)
         entries.append(CaseDiaryEntry(
-            para_number="(02)",
-            date=fir_date_disp,
-            time=None,
-            action_location="कांड दैनिकी अवलोकन",
-            content=para_2_content,
+            para_number="(01)",
+            date=target_diary_date,
+            time=meta.fir_time or None,
+            action_location="प्राथमिकी",
+            content=para_1_content,
             images=meta.evidence_images or [],
             application_text=meta.complaint_text or None,
         ))
@@ -170,16 +169,16 @@ class CaseDiaryGenerator:
             district=meta.district,
             police_station=meta.police_station,
             fir_number=meta.fir_number,
-            fir_date=meta.fir_date,
+            fir_date=fir_date_disp,
             acts_and_sections=meta.acts_and_sections,
-            incident_date=meta.incident_date or meta.fir_date,
+            incident_date=incident_date_disp,
             incident_place=meta.place_of_occurrence,
             special_case_no=meta.special_case_no or "",
             vs_name=meta.vs_name or "बिहार सरकार",
             investigating_officer_name=meta.investigating_officer_name,
             investigating_officer_rank=meta.investigating_officer_rank,
-            submission_date=meta.fir_date,
-            diary_date=meta.fir_date,
+            submission_date=target_diary_date,
+            diary_date=target_diary_date,
             entries=entries,
             bns_guidance=checklist
         )
@@ -263,7 +262,7 @@ class CaseDiaryGenerator:
     def generate(self, meta: FIRMetadata, diary_number: str = "01", use_bns_modern: bool = True, start_para_number: Optional[int] = None, diary_date: Optional[str] = None) -> CaseDiary:
         """Main dispatcher."""
         if diary_number in ["01", "1"]:
-            return self.generate_diary_01(meta, use_bns_modern=use_bns_modern)
+            return self.generate_diary_01(meta, use_bns_modern=use_bns_modern, diary_date=diary_date)
         return self.generate_subsequent_diary(
             meta,
             diary_number=diary_number,

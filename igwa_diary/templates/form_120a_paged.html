@@ -117,12 +117,13 @@ body {
     <div class="header">
         <div class="hrow">
             <div class="h-form">अनुसूची 47, प्रपत्र संख्या 120 अ</div>
+            <div class="h-diary"><span class="unit">केस-दैनिक सं0 {{ diary.diary_number }}</span></div>
             <div class="h-supplement">{{ diary.supplement_label or '' }}</div>
         </div>
         <div class="hrow">
             <div class="h-ah">आ०ह० प्रपत्र संख्या 30 अ</div>
             <div class="h-rule">(नियम-164)</div>
-            <div class="h-diary"><span class="unit">केस-दैनिक सं0 {{ diary.diary_number }}</span>   <span class="unit">.................... विशेष रिपोर्ट{% if diary.special_case_no %} {{ diary.special_case_no }}{% endif %}.....................</span></div>
+            <div class="h-diary"><span class="unit">.................... विशेष रिपोर्ट{% if diary.special_case_no %} {{ diary.special_case_no }}{% endif %}.....................</span></div>
         </div>
         {% set is_subsequent = diary.diary_number not in ('01', '1') %}
         <div class="hgrid">
@@ -147,13 +148,14 @@ body {
             <div class="left-item date-value">{{ entry.progress_date }}</div>
             {% else %}
             {% if loop.first and entry.date %}
-            <div class="left-item date-label">दिनांक</div>
-            <div class="left-item date-value">{{ entry.date }}</div>
+            <div class="left-item date-value">दिनांक-{{ entry.date }}</div>
             {% elif entry.date and loop.index0 > 0 and diary.entries[loop.index0 - 1].date != entry.date %}
-            <div class="left-item date-value">{{ entry.date }}</div>
+            <div class="left-item date-value">दिनांक-{{ entry.date }}</div>
             {% endif %}
             {% if entry.time %}
-            <div class="left-item">{{ entry.time if 'समय' in entry.time else 'समय- ' ~ entry.time }}{{ '' if ('बजे' in entry.time or 'Hrs' in entry.time or 'am' in entry.time|lower or 'pm' in entry.time|lower) else ' बजे' }}</div>
+            <div class="left-item tight">{{ entry.time if 'समय' in entry.time else 'समय- ' ~ entry.time }}{{ '' if ('बजे' in entry.time or 'Hrs' in entry.time or 'am' in entry.time|lower or 'pm' in entry.time|lower) else ' बजे' }}</div>
+            {% elif loop.first and diary.diary_number in ('01', '1') %}
+            <div class="left-item tight">समय:-</div>
             {% endif %}
             {% endif %}
             {% if entry.title or entry.action_location %}

@@ -106,6 +106,7 @@ class FIRPayload(BaseModel):
     district:         str            = Field(...,  alias="district",           description="जिला (e.g. सारण, पटना)")
     caseNumber:      Optional[str]  = Field(None, alias="caseNumber",        description="Case / कांड सं० (यदि अलग हो)")
     firDate:         str            = Field(...,  alias="fIRDate",           description="FIR दर्ज होने की तिथि (DD/MM/YYYY or YYYY-MM-DD)")
+    diaryDate:       Optional[str]  = Field(None, alias="diaryDate",         description="दैनिकी की तिथि (यदि FIR तिथि से अलग हो)")
     caseType:        Optional[str]  = Field(None, alias="caseType",          description="CRIMINAL | CYBER_CRIME | FINANCIAL_FRAUD | DOMESTIC_VIOLENCE | CIVIL | OTHER")
     incidentDate:    Optional[str]  = Field(None, alias="incidentDate",      description="घटना की तिथि")
     incidentLocation:Optional[str]  = Field(None, alias="incidentLocation", description="घटना का स्थान / Place of Occurrence")

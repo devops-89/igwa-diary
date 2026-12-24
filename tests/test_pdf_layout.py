@@ -366,8 +366,9 @@ class PublicationTests(IsolatedDiaryTest):
                     self.assertEqual(downloaded.content, self.blobs[body["diary_pdf_url"]])
                     with pymupdf.open(stream=downloaded.content, filetype="pdf") as pdf:
                         page = pdf[-1]
-                        heading = page.search_for("समर्पित")[-1]
-                        name = page.search_for("सुनील कुमार")[-1]
+                        words = page.get_text("words")
+                        heading = pymupdf.Rect(next(w[:4] for w in reversed(words) if w[4] == "समर्पित"))
+                        name = pymupdf.Rect(next(w[:4] for w in reversed(words) if w[4] == "सुनील"))
                         images = page.get_image_info()
                         gaps.append(name.y0 - heading.y1)
                         if value:

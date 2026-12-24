@@ -163,11 +163,11 @@ class TestDynamicCaseDiary(IsolatedDiaryTest):
         self.assertEqual(diary.district, "सारण")
         self.assertEqual(diary.fir_number, "675/25")
 
-        # A new Day 01 has 2 paragraphs: (01) Opening, (02) कांड दैनिकी अवलोकन. Closure is added on lock.
-        self.assertEqual(len(diary.entries), 2)
-        self.assertEqual([e.para_number for e in diary.entries], ["(01)", "(02)"])
+        # A new Day 01 has 1 paragraph: (01) प्राथमिकी. Closure is added on lock.
+        self.assertEqual(len(diary.entries), 1)
+        self.assertEqual([e.para_number for e in diary.entries], ["(01)"])
         action_tags = [e.action_location for e in diary.entries if e.action_location]
-        self.assertEqual(action_tags, ["कांड दैनिकी अवलोकन"])
+        self.assertEqual(action_tags, ["प्राथमिकी"])
         self.assertFalse(any("दैनिकी लिखना बंद किया" in e.content for e in diary.entries))
 
         # Check rendered HTML
@@ -244,7 +244,7 @@ class TestDynamicCaseDiary(IsolatedDiaryTest):
         self.assertEqual(meta.fir_number, "675/25")
         diary = generate_case_diary(RAW_OCR_SARAN_675, api_key="invalid_dummy_test_key_12345")
         self.assertEqual(diary.fir_number, "675/25")
-        self.assertEqual(len(diary.entries), 2)
+        self.assertEqual(len(diary.entries), 1)
 
     def test_evidence_images_support(self):
         """Verify evidence images are embedded into diary entry and rendered in HTML & PDF."""
@@ -254,7 +254,7 @@ class TestDynamicCaseDiary(IsolatedDiaryTest):
             evidence_images=[sample_img_b64]
         )
 
-        obs_entries = [e for e in diary.entries if "कांड दैनिकी अवलोकन" in (e.action_location or "")]
+        obs_entries = [e for e in diary.entries if "प्राथमिकी" in (e.action_location or "")]
         self.assertEqual(len(obs_entries), 1)
         self.assertEqual(len(obs_entries[0].images), 1)
         self.assertEqual(obs_entries[0].images[0], sample_img_b64)
@@ -310,21 +310,21 @@ class TestDynamicCaseDiary(IsolatedDiaryTest):
         diary1_id = data["diary_id"]
 
         try:
-            # TEST 1 & 2: Day 01 progress is its own paragraph (03); it is never merged into (02)
+            # TEST 1 & 2: Day 01 progress is its own paragraph (02); it is never merged into (01)
             d1_before = client.get(f"/python/api/diary/{diary1_id}").json()
-            self.assertEqual(len(d1_before["entries"]), 2)
-            intro_before = d1_before["entries"][1]["content"]
+            self.assertEqual(len(d1_before["entries"]), 1)
+            intro_before = d1_before["entries"][0]["content"]
             prog_day1 = client.post(f"/python/api/case/{case_id}/progress", json={
                 "progress": "अतिरिक्त अवलोकन: वादी द्वारा प्रस्तुत मोबाइल नंबर का विवरण संलग्न किया गया।",
             })
             self.assertEqual(prog_day1.status_code, 200)
             self.assertEqual(prog_day1.json()["diary_id"], diary1_id)
-            self.assertEqual(prog_day1.json()["para_number"], "(03)")
+            self.assertEqual(prog_day1.json()["para_number"], "(02)")
             d1_after = client.get(f"/python/api/diary/{diary1_id}").json()
-            self.assertEqual(len(d1_after["entries"]), 3)
-            self.assertEqual(d1_after["entries"][1]["content"], intro_before)
-            self.assertNotIn("अतिरिक्त अवलोकन", d1_after["entries"][1]["content"])
-            self.assertIn("अतिरिक्त अवलोकन", d1_after["entries"][2]["content"])
+            self.assertEqual(len(d1_after["entries"]), 2)
+            self.assertEqual(d1_after["entries"][0]["content"], intro_before)
+            self.assertNotIn("अतिरिक्त अवलोकन", d1_after["entries"][0]["content"])
+            self.assertIn("अतिरिक्त अवलोकन", d1_after["entries"][1]["content"])
 
             # Upload real image and PDF fixtures after the Day 01 progress check.
             from io import BytesIO
@@ -434,7 +434,7 @@ class TestDynamicCaseDiary(IsolatedDiaryTest):
     def _create_progress_date_case(self, client, fir_date):
         response = client.post("/python/api/process-fir-payload", json={
             "firNumber": "920/26", "policeStation": "Kasba", "district": "Purnea",
-            "fIRDate": fir_date, "complaintName": "Progress Date Test",
+            "fIRDate": fir_date, "diaryDate": fir_date, "complaintName": "Progress Date Test",
         })
         self.assertEqual(response.status_code, 200, response.text)
         return response.json()["case_id"]
@@ -482,7 +482,7 @@ class TestDynamicCaseDiary(IsolatedDiaryTest):
             self.assertEqual(list(self.db.case_diary_entries.find({"caseDiaryId": result["diary_id"]})), [entry])
             self.assertEqual(entry["entryNumber"], 1)
             self.assertEqual(entry["entryText"]["hi"], request["progress"])
-            self.assertEqual(entry["paraNumber"], "(05)")
+            self.assertEqual(entry["paraNumber"], "(04)")
             self.assertEqual(entry["activityDate"], "29/02/24")
             self.assertEqual(entry["progressDate"], "29-02-2024")
             self.assertEqual(entry["activityTime"], result["activity_time"])
@@ -534,7 +534,7 @@ class TestDynamicCaseDiary(IsolatedDiaryTest):
         with self.client() as client:
             case_id = self._create_progress_date_case(client, now.strftime("%d/%m/%y"))
             url = f"/python/api/case/{case_id}/progress"
-            for para_number, fields in (("(03)", {}), ("(04)", {"progress_date": None})):
+            for para_number, fields in (("(02)", {}), ("(03)", {"progress_date": None})):
                 with self.subTest(fields=fields):
                     response = client.post(url, json={"progress": "Recorded progress.", **fields})
                     self.assertEqual(response.status_code, 200, response.text)
@@ -555,7 +555,7 @@ class TestDynamicCaseDiary(IsolatedDiaryTest):
             legacy = client.post(f"/python/api/diary/{result['diary_id']}/progress",
                                  json={"progress": "Recorded progress."})
             self.assertEqual(legacy.status_code, 200, legacy.text)
-            self.assertEqual(legacy.json()["para_number"], "(05)")
+            self.assertEqual(legacy.json()["para_number"], "(04)")
             self.assertEqual(legacy.json()["activity_date"], now.strftime("%d/%m/%y"))
 
             # Simulate an older entry created when UTC and IST fall on different dates.
@@ -584,7 +584,7 @@ class TestDynamicCaseDiary(IsolatedDiaryTest):
                     response = client.post(url, json={"progress": "Recorded progress.", "progress_date": invalid})
                     self.assertEqual(response.status_code, 422, response.text)
                     self.assertEqual(response.json()["detail"][0]["loc"], ["body", "progress_date"])
-            self.assertEqual(self.db.case_diary_entries.count_documents({"caseId": case_id}), 2)
+            self.assertEqual(self.db.case_diary_entries.count_documents({"caseId": case_id}), 1)
 
     def test_progress_api_new_schema(self):
         """Test new progress API: progress-only schema, auto date/time, Gemini title, fallback."""
@@ -717,12 +717,20 @@ class TestDynamicCaseDiary(IsolatedDiaryTest):
         self.assertEqual(meta.complaint_text, full_app)
 
         gen = CaseDiaryGenerator()
-        diary = gen.generate_diary_01(meta)
-        para2 = diary.entries[1].content
-        self.assertIn(full_app, para2)
-        self.assertNotIn("संपर्क/संलिप्तता पाई गई है", para2)
+        diary = gen.generate_diary_01(meta, diary_date="25/02/24")
+        self.assertEqual(len(diary.entries), 1)
+        self.assertEqual(diary.entries[0].para_number, "(01)")
+        self.assertEqual(diary.entries[0].action_location, "प्राथमिकी")
+        self.assertEqual(diary.fir_date, "22/02/24")
+        self.assertEqual(diary.diary_date, "25/02/24")
+        self.assertEqual(diary.entries[0].date, "25/02/24")
+        para1 = diary.entries[0].content
+        self.assertIn(full_app, para1)
+        self.assertNotIn("संपर्क/संलिप्तता पाई गई है", para1)
 
         html = get_diary_html(diary)
+        self.assertIn("दिनांक-25/02/24", html)
+        self.assertIn("तिथि- 22/02/24", html)
         self.assertIn("width: 112.4pt", html)  # 19.5% investigation date column
         self.assertIn("white-space: pre-wrap", html)
 

@@ -1917,7 +1917,7 @@ def build_case_diary_model_from_db(
             content=txt,
             application_text=(
                 meta.complaint_text
-                if meta and meta.complaint_text and diary_no_int == 1 and e.get("paraNumber") == "(02)"
+                if meta and meta.complaint_text and diary_no_int == 1 and e.get("paraNumber") in ("(01)", "(02)")
                 and not e.get("evidenceUpload") else None
             ),
             images=imgs,
