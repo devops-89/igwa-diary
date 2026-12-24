@@ -202,6 +202,10 @@ class ConversationHistoryTests(IsolatedDiaryTest):
             self.assertEqual(client.post(lock_path, json={"conversation_id": cid}).status_code, 400)
             self.assertEqual(client.get(f"{ROOT}/download-pdf/{diary_id}").status_code, 200)
             self.assertEqual(client.get(f"{ROOT}/case/{case_id}/evidence").status_code, 200)
+        expected = {"diary_id": diary_id, "diaryNo": "01", "isDiaryLocked": False}
+        for response in (case, progress, evidence, replay.json()):
+            self.assertEqual(response["diary_details"], expected)
+        self.assertEqual(lock.json()["diary_details"], {**expected, "isDiaryLocked": True})
         for response in (progress, evidence, lock.json()):
             self.assertEqual(response["conversation_id"], cid)
             self.assertEqual(response["pdf_status"], "current")

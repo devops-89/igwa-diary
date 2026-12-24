@@ -116,7 +116,7 @@ class EvidenceTests(IsolatedDiaryTest):
             listing = client.get(f"{ROOT}/case/{case_id}/evidence").json()["evidence"]
             self.assertEqual(first["evidence"], listing[:1])
             self.assertEqual(batch["evidence"], listing[1:])
-            expected_fields = {"success", "message", "case_id", "count", "diary_id", "diary_no",
+            expected_fields = {"diary_details", "success", "message", "case_id", "count", "diary_id", "diary_no",
                                "diary_date", "evidence", "pdf_download_url", "diary_pdf_url", "pdf_status",
                                "case_pdf_url", "case_pdf_status", "conversation_id"}
             self.assertEqual(set(first), expected_fields)
@@ -644,6 +644,9 @@ class EvidenceTests(IsolatedDiaryTest):
             self.assertEqual([item["evidenceNo"] for item in listing["evidence"]], list(range(1, 9)))
             self.assertIn(first["diary_id"], {item["diaryId"] for item in listing["evidence"]})
             self.assertIn(later["diary_id"], {item["diaryId"] for item in listing["evidence"]})
+            self.assertEqual(later["diary_details"], {
+                "diary_id": later["diary_id"], "diaryNo": "02", "isDiaryLocked": False,
+            })
             self.assertEqual(later["evidence"][0]["evidenceId"], "FIR/0286/2026-EVE-08")
             self.assertEqual(locked_entries, database.get_entries_for_diary_from_mongodb(first["diary_id"]))
             new_entries = database.get_entries_for_diary_from_mongodb(later["diary_id"])
