@@ -88,7 +88,7 @@ body {
 
 .para-number { text-align: center; font-weight: 700; padding-bottom: 5pt; }
 .para-body { white-space: pre-wrap; text-align: justify; }
-.evidence-group + .para-body, .para-body + .para-body { padding-top: 4pt; }
+.evidence-group + .para-body, .para-body + .para-body { padding-top: 8pt; }
 .row.top > .cell-right > .para-body:first-child,
 .row.top > .cell-right > .evidence-group:first-child { padding-top: 2pt; }
 
@@ -159,7 +159,8 @@ body {
             {% endif %}
             {% endif %}
             {% if entry.title or entry.action_location %}
-            <div class="left-item action-tag">{{ entry.title or entry.action_location }}</div>
+            {% set tag_text = entry.title or entry.action_location %}
+            <div class="left-item action-tag{% if loop.first and diary.diary_number in ('01', '1') and tag_text == 'प्राथमिकी' %} primary-fir-tag{% endif %}">{{ tag_text }}</div>
             {% endif %}
             {% endif %}
         </div>
@@ -169,7 +170,14 @@ body {
             {% set inline_statement = uploaded and not uploaded.preview and entry.content|length <= 600 %}
             {% set repeats_statement = uploaded and uploaded.photoStatement and entry.content|trim == uploaded.photoStatement %}
             {% if entry.content and not inline_statement and not repeats_statement %}
+            {% set app_marker = "का विवरण निम्न प्रकार है :-\n" %}
+            {% if app_marker in entry.content %}
+            {% set split_parts = entry.content.split(app_marker, 1) %}
+            <div class="block para-body" data-kind="text">{{ split_parts[0] ~ "का विवरण निम्न प्रकार है :-" }}</div>
+            <div class="block para-body" data-kind="text">{{ split_parts[1] }}</div>
+            {% else %}
             <div class="block para-body" data-kind="text">{{ entry.content }}</div>
+            {% endif %}
             {% endif %}
             {% for img in entry.images or [] %}
             <div class="block evidence-group evidence-gallery" data-kind="figure"><img class="evidence-image" src="{{ img|image_source }}" alt="संलग्न साक्ष्य"></div>
@@ -438,6 +446,17 @@ body {
                     body = newPage(header);
                     openRow(false);
                     labelled = false;
+                }
+            }
+            const firTag = row.querySelector(":scope > .cell-left > .primary-fir-tag");
+            if (firTag) {
+                const bodyTop = body.getBoundingClientRect().top;
+                const bodyHeight = limit(body) - bodyTop;
+                const maxTagTop = Math.min(row.getBoundingClientRect().bottom, limit(body)) - firTag.getBoundingClientRect().height - 12;
+                const desiredTop = Math.min(bodyTop + bodyHeight * 0.44, maxTagTop);
+                const currentTop = firTag.getBoundingClientRect().top;
+                if (desiredTop > currentTop + 4) {
+                    firTag.style.marginTop = (parseFloat(getComputedStyle(firTag).marginTop) + (desiredTop - currentTop)) + "px";
                 }
             }
         }

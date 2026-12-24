@@ -202,15 +202,15 @@ class PublicationTests(IsolatedDiaryTest):
     def test_open_fir_reflows_across_dates_until_lock(self):
         with self.client() as client, patch("igwa_diary.llm_client.generate_progress_title", return_value="जाँच"):
             case = client.post(ROOT + "/process-fir-payload", json={
-                "firNumber": "124/24", "fIRDate": "01/02/24", "policeStation": "कसबा",
+                "firNumber": "124/24", "fIRDate": "01/02/24", "diaryDate": "01/02/24", "policeStation": "कसबा",
                 "district": "पूर्णियाँ", "complaintName": "अजय", "legalSection": "BNS 303",
                 "application": "महोदय, घटना की जाँच करने की कृपा करें। " * 7 + "FIR-END",
             }).json()
             first, case_id = case["diary_id"], case["case_id"]
             url = f"{ROOT}/case/{case_id}/progress"
             for number, endpoint, fields in [
-                (3, url, {"progress": "बयान FIRST", "progress_date": "02-02-2024"}),
-                (4, f"{ROOT}/diary/{first}/progress", {"progress": "निरीक्षण SECOND"}),
+                (2, url, {"progress": "बयान FIRST", "progress_date": "02-02-2024"}),
+                (3, f"{ROOT}/diary/{first}/progress", {"progress": "निरीक्षण SECOND"}),
             ]:
                 result = client.post(endpoint, json=fields).json()
                 self.assertEqual(result["diary_id"], first)

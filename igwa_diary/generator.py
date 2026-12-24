@@ -92,7 +92,7 @@ class CaseDiaryGenerator:
         # together with its heading when none was received.
         if meta.complaint_text and meta.complaint_text.strip():
             obs_parts.append(
-                f"{intro_text}\n"
+                f"{intro_text}\n\n"
                 f"वादी द्वारा प्रस्तुत मूल {vadi_doc} का विवरण निम्न प्रकार है :-\n"
                 f"{meta.complaint_text}"
             )
